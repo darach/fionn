@@ -146,10 +146,24 @@ pub trait LedgerStore: Send + Sync {
 /// process appended or claimed behind our back the successor is there, the cache is
 /// dropped, and the full scan runs exactly as before. So a concurrent writer is still
 /// detected; it is simply no longer assumed on every call.
+///
+/// ## Why no lock descriptor is held
+///
+/// Every operation opens `<root>/lock`, takes an exclusive `flock`, operates, and
+/// closes it. The ledger keeps no descriptor between operations, so a process may hold
+/// any number of ledgers open without spending a descriptor on each (KOALA-055: ~960
+/// leaked lock fds in a long-lived process).
+///
+/// Threads sharing one `DirectoryLedger` are excluded by an in-process mutex taken
+/// before the file lock. A single held descriptor did not exclude them, since `flock`
+/// belongs to the open file description and every thread using it held the lock at
+/// once. The mutex does not rely on per-description `flock` semantics, which some
+/// filesystems (NFS, where `flock` is emulated by per-process `fcntl` locks) lack.
 #[derive(Debug)]
 pub struct DirectoryLedger {
     root: PathBuf,
-    lock: File,
+    /// Excludes threads of this process; the file lock excludes other processes.
+    operation: Mutex<()>,
     /// Last known append position. Only ever read under `with_lock`.
     head: Mutex<Option<u64>>,
     /// Last known writer fence. Only ever read under `with_lock`.
@@ -201,17 +215,10 @@ impl DirectoryLedger {
         fs::create_dir_all(root.join("records")).map_err(Error::Io)?;
         fs::create_dir_all(root.join("fences")).map_err(Error::Io)?;
         fs::create_dir_all(root.join("staging")).map_err(Error::Io)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(root.join("lock"))
-            .map_err(Error::Io)?;
         let verification = Arc::new(Mutex::new(Verification::Pending));
         let ledger = Self {
             root,
-            lock,
+            operation: Mutex::new(()),
             head: Mutex::new(None),
             fence: Mutex::new(None),
             verification: Arc::clone(&verification),
@@ -262,10 +269,27 @@ impl DirectoryLedger {
         &self.root
     }
 
+    /// Run `operation` holding the ledger's exclusive lock.
+    ///
+    /// Threads of this process queue on the in-process mutex; the lock file is then
+    /// opened, `flock`ed against other processes, and closed on return, so no
+    /// descriptor outlives the operation. A poisoned mutex is recovered: it guards no
+    /// data, and the on-disk state is re-validated by every operation.
     fn with_lock<T>(&self, operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-        self.lock.lock_exclusive().map_err(Error::Io)?;
+        let _thread = self
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("lock"))
+            .map_err(Error::Io)?;
+        lock.lock_exclusive().map_err(Error::Io)?;
         let result = operation();
-        let unlock = FileExt::unlock(&self.lock).map_err(Error::Io);
+        let unlock = FileExt::unlock(&lock).map_err(Error::Io);
         match (result, unlock) {
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
             (Ok(value), Ok(())) => Ok(value),
@@ -332,7 +356,37 @@ impl DirectoryLedger {
             .collect()
     }
 
-    fn publish(&self, kind: &str, destination: &Path, bytes: &[u8]) -> Result<(), Error> {
+    /// Publish an encoded record at `destination`, the successor of `expected`.
+    ///
+    /// If the hard link finds the name taken, someone committed that cursor without our
+    /// lock seeing it; that is a cursor conflict, reported with the head as it now is.
+    fn publish_record(
+        &self,
+        expected: Cursor,
+        destination: &Path,
+        encoded: &[u8],
+    ) -> Result<(), Error> {
+        self.publish("record", destination, encoded, || {
+            match self.head_locked() {
+                Ok(actual) => Error::CursorConflict { expected, actual },
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// Stage `bytes` and hard-link them into place at `destination`.
+    ///
+    /// The hard link is the commit point and is atomic: it never replaces an existing
+    /// entry. If `destination` already exists the staged copy is removed and `conflict`
+    /// supplies the error, so a lost race surfaces as the matching conflict rather than
+    /// as `Io(AlreadyExists)`.
+    fn publish(
+        &self,
+        kind: &str,
+        destination: &Path,
+        bytes: &[u8],
+        conflict: impl FnOnce() -> Error,
+    ) -> Result<(), Error> {
         let staging = self.root.join("staging");
         let (stage_path, mut stage_file) = loop {
             let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -346,7 +400,19 @@ impl DirectoryLedger {
         };
         stage_file.write_all(bytes).map_err(Error::Io)?;
         stage_file.sync_all().map_err(Error::Io)?;
-        fs::hard_link(&stage_path, destination).map_err(Error::Io)?;
+        drop(stage_file);
+        match fs::hard_link(&stage_path, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&stage_path).map_err(Error::Io)?;
+                sync_directory(&staging)?;
+                return Err(conflict());
+            }
+            Err(error) => {
+                fs::remove_file(&stage_path).ok();
+                return Err(Error::Io(error));
+            }
+        }
         sync_directory(destination.parent().ok_or_else(|| Error::Corrupt {
             path: destination.to_path_buf(),
             reason: "published path has no parent".into(),
@@ -373,7 +439,15 @@ impl LedgerStore for DirectoryLedger {
             }
             let claimed = Fence(expected.0.checked_add(1).ok_or(Error::FenceOverflow)?);
             let destination = self.fences_path().join(fence_name(claimed));
-            self.publish("fence", &destination, &claimed.0.to_le_bytes())?;
+            self.publish(
+                "fence",
+                &destination,
+                &claimed.0.to_le_bytes(),
+                || match self.current_fence_locked() {
+                    Ok(actual) => Error::FenceConflict { expected, actual },
+                    Err(error) => error,
+                },
+            )?;
             *self.fence.lock().expect("fence cache poisoned") = Some(claimed.0);
             Ok(claimed)
         })
@@ -400,7 +474,7 @@ impl LedgerStore for DirectoryLedger {
             let cursor = Cursor(expected.0.checked_add(1).ok_or(Error::CursorOverflow)?);
             let (encoded, root) = encode_record(cursor, fence, payload)?;
             let destination = self.records_path().join(record_name(cursor));
-            self.publish("record", &destination, &encoded)?;
+            self.publish_record(expected, &destination, &encoded)?;
             *self.head.lock().expect("head cache poisoned") = Some(cursor.0);
             Ok(AppendReceipt {
                 cursor,
@@ -822,6 +896,115 @@ mod tests {
             DirectoryLedger::open(&path).unwrap().head().unwrap(),
             Cursor(1)
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// KOALA-055: threads sharing one ledger must exclude each other. With the lock fd
+    /// held in the struct, `flock` on that single open file description admitted every
+    /// thread at once, so two critical sections overlapped.
+    #[test]
+    fn threads_sharing_one_ledger_are_mutually_excluded() {
+        use std::sync::atomic::AtomicUsize;
+        let (path, ledger, _fence) = open_test("exclusion");
+        let ledger = Arc::new(ledger);
+        let inside = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (ledger, inside, overlaps, barrier) = (
+                    Arc::clone(&ledger),
+                    Arc::clone(&inside),
+                    Arc::clone(&overlaps),
+                    Arc::clone(&barrier),
+                );
+                thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20 {
+                        ledger
+                            .with_lock(|| {
+                                if inside.fetch_add(1, Ordering::SeqCst) != 0 {
+                                    overlaps.fetch_add(1, Ordering::SeqCst);
+                                }
+                                thread::sleep(std::time::Duration::from_micros(200));
+                                inside.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            overlaps.load(Ordering::SeqCst),
+            0,
+            "critical sections overlapped"
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// KOALA-055 repro: eight threads racing appends on one shared ledger. Every loser
+    /// must see `CursorConflict`, never `Io(AlreadyExists)` from the record hard link,
+    /// and every success must be a distinct record.
+    #[test]
+    fn shared_ledger_losers_see_cursor_conflict() {
+        let (path, ledger, fence) = open_test("shared-race");
+        let ledger = Arc::new(ledger);
+        let barrier = Arc::new(Barrier::new(8));
+        // Collected so every thread is spawned before any is joined.
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (ledger, barrier) = (Arc::clone(&ledger), Arc::clone(&barrier));
+                thread::spawn(move || {
+                    barrier.wait();
+                    let mut committed = 0usize;
+                    for _ in 0..40 {
+                        let head = ledger.head().unwrap();
+                        match ledger.compare_and_append(head, fence, b"x") {
+                            Ok(_) => committed += 1,
+                            Err(Error::CursorConflict { .. }) => {}
+                            Err(other) => panic!("loser saw {other:?}, not CursorConflict"),
+                        }
+                    }
+                    committed
+                })
+            })
+            .collect();
+        let committed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(ledger.head().unwrap(), Cursor(committed as u64));
+        assert_eq!(ledger.replay().unwrap().len(), committed);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A hard link that loses to an unlocked writer is a conflict, not an I/O failure,
+    /// and leaves no staging residue behind.
+    #[test]
+    fn publish_collision_maps_to_cursor_conflict() {
+        let (path, ledger, fence) = open_test("collision");
+        let (encoded, _) = encode_record(Cursor(1), fence, b"theirs").unwrap();
+        let destination = path.join("records").join(record_name(Cursor(1)));
+        // Cache head 0, then -- after the cursor check would already have passed --
+        // another writer commits cursor 1, and our hard link finds the name taken.
+        assert_eq!(ledger.head().unwrap(), Cursor(0));
+        let result = ledger.with_lock(|| {
+            fs::write(&destination, &encoded).map_err(Error::Io)?;
+            ledger.publish_record(Cursor(0), &destination, b"ours")
+        });
+        assert!(
+            matches!(
+                result,
+                Err(Error::CursorConflict {
+                    expected: Cursor(0),
+                    actual: Cursor(1)
+                })
+            ),
+            "got {result:?}"
+        );
+        assert_eq!(fs::read_dir(path.join("staging")).unwrap().count(), 0);
         fs::remove_dir_all(path).unwrap();
     }
 

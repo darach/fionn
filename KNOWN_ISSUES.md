@@ -225,3 +225,25 @@ Both produced invalid JSON Patch text. Found by fleet (fleetd's live WebSocket p
 sessions failed `JSON.parse` in the browser). Fixed: `skip_end` only steps past a real end node;
 every char below U+0020 is escaped as `\u00XX`. Regression test:
 `fleet/crates/fleetd/src/fj.rs` `patch_values_keep_keys_after_empty_objects_and_escape_control_chars`.
+
+### FIONN-REPO-01 — ledger, object-store, cas and sig crates uncommitted (koala KOALA-004) — FIXED 2026-11-07
+
+`fionn-ledger`, `fionn-object-store`, `fionn-cas` and `fionn-sig` existed only in the working
+tree while solo and koala depended on them by path, so there was no committed state to build
+or restore from. Committed in `9e3c7b5` on branch `koala/ledger-hardening` (not yet merged
+to `main`).
+
+### FIONN-LEDGER-01 — `DirectoryLedger` held its lock fd for life; threads sharing it were not excluded (koala KOALA-055) — FIXED 2026-11-07
+
+`DirectoryLedger::open` opened `<root>/lock` once and kept it, and `with_lock` `flock`ed that
+one descriptor. A process opening many ledgers held one fd per ledger (koala: ~960 after 2.75
+days). And `flock` belongs to the open file description, so every thread sharing one ledger
+held the lock at once: two appends at the same head both reached `publish`, and the loser got
+`Io(AlreadyExists)` from the record hard link instead of `CursorConflict`. Fixed: an
+in-process mutex per ledger excludes threads; the lock file is opened, locked and closed
+inside each operation, so no descriptor is held between operations; `publish` maps a hard
+link's `AlreadyExists` to `CursorConflict` / `FenceConflict` and removes its staged copy.
+Regression tests: `threads_sharing_one_ledger_are_mutually_excluded`,
+`shared_ledger_losers_see_cursor_conflict`, `publish_collision_maps_to_cursor_conflict`
+(`fionn-ledger/src/lib.rs`), `open_ledgers_hold_no_descriptors`
+(`fionn-ledger/tests/descriptors.rs`).
