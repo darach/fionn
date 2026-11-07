@@ -22,7 +22,7 @@ use crate::exceptions::JSONDecodeError;
 use crate::types::{json_to_py, py_to_json};
 
 /// Merge strategy for CRDT operations.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, PartialEq, Eq)]
 pub enum MergeStrategy {
     /// Last-writer-wins based on timestamp

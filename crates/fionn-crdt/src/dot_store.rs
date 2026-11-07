@@ -67,6 +67,16 @@ impl CausalContext {
                 .is_some_and(|&other_seq| self_seq <= other_seq)
         })
     }
+
+    /// Each replica's highest observed sequence, as a dot: what a replica
+    /// sends so a peer can answer with only the deltas it hasn't seen.
+    pub fn frontier(&self) -> impl Iterator<Item = Dot> + '_ {
+        self.context.iter().map(|(&replica_id, &sequence)| Dot {
+            replica_id,
+            sequence,
+        })
+    }
+
     /// Merge another causal context into this one
     pub fn merge(&mut self, other: Self) {
         for (replica, seq) in other.context {
@@ -196,6 +206,23 @@ mod tests {
 
         ctx.observe(dot2);
         assert!(ctx.has_observed(dot2));
+    }
+
+    #[test]
+    fn test_frontier_rebuilds_the_context() {
+        let mut ctx = CausalContext::new();
+        ctx.observe(Dot::new(1, 5));
+        ctx.observe(Dot::new(1, 9));
+        ctx.observe(Dot::new(2, 3));
+        let mut front: Vec<Dot> = ctx.frontier().collect();
+        front.sort_by_key(|d| d.replica_id);
+        assert_eq!(front, vec![Dot::new(1, 9), Dot::new(2, 3)]);
+
+        let mut rebuilt = CausalContext::new();
+        for d in front {
+            rebuilt.observe(d);
+        }
+        assert!(rebuilt.happened_before(&ctx) && ctx.happened_before(&rebuilt));
     }
 
     #[test]

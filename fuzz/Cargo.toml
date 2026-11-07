@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+afl = { version = "0.18", optional = true }
 
 [dependencies.fionn-core]
 path = "../crates/fionn-core"
@@ -56,10 +57,71 @@ toml = []
 csv = []
 ison = []
 toon = []
+# AFL backend (cargo-afl). Enables the `fuzz_*` AFL bins below; requires the AFL
+# toolchain to link, so it is off by default and never part of a plain build.
+afl-fuzz = ["dep:afl"]
 
 # Prevent this from interfering with workspaces
 [workspace]
 
+# --- AFL targets (cargo-afl; build with `just afl-build`) --------------------
+[[bin]]
+name = "fuzz_tape"
+path = "targets/fuzz_tape.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff"
+path = "targets/fuzz_diff.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gron"
+path = "targets/fuzz_gron.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_classify"
+path = "targets/fuzz_classify.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_path"
+path = "targets/fuzz_path.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jsonl"
+path = "targets/fuzz_jsonl.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_formats"
+path = "targets/fuzz_formats.rs"
+required-features = ["afl-fuzz"]
+test = false
+doc = false
+bench = false
+
+# --- libFuzzer targets (cargo-fuzz / OSS-Fuzz) ------------------------------
 [[bin]]
 name = "fuzz_tape_libfuzzer"
 path = "fuzz_targets/fuzz_tape_libfuzzer.rs"

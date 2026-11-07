@@ -386,7 +386,7 @@ fn parse_quoted_string(bytes: &[u8]) -> (String, usize) {
 }
 
 /// Find the end of a quoted string (position of closing quote).
-fn find_string_end(bytes: &[u8]) -> usize {
+const fn find_string_end(bytes: &[u8]) -> usize {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {

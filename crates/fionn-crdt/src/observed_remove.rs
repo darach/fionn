@@ -115,7 +115,7 @@ impl ObservedRemoveProcessor {
         let mut still_pending = Vec::new();
 
         // Collect operations first to avoid borrowing issues
-        let pending_ops: Vec<DsonOperation> = self.pending_operations.drain(..).collect();
+        let pending_ops: Vec<DsonOperation> = std::mem::take(&mut self.pending_operations);
 
         for operation in pending_ops {
             if let Some(processed_op) = self.process_operation(&operation) {

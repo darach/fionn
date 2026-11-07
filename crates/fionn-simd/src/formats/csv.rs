@@ -232,7 +232,7 @@ impl CsvParser {
 
     /// Check if a field is quoted
     #[must_use]
-    pub fn is_quoted(field: &[u8]) -> bool {
+    pub const fn is_quoted(field: &[u8]) -> bool {
         field.len() >= 2 && field[0] == b'"' && field[field.len() - 1] == b'"'
     }
 
@@ -263,7 +263,7 @@ impl CsvParser {
     /// Auto-detect delimiter from first line
     #[must_use]
     pub fn detect_delimiter(lines: &[&[u8]]) -> u8 {
-        let candidates = [b',', b'\t', b'|', b';'];
+        let candidates = *b",\t|;";
         let mut best = b',';
         let mut best_count = 0;
 
@@ -337,7 +337,7 @@ impl CsvParser {
 
     /// Check if a field is quoted
     #[must_use]
-    pub fn is_quoted_field(field: &[u8]) -> bool {
+    pub const fn is_quoted_field(field: &[u8]) -> bool {
         field.len() >= 2 && field[0] == b'"' && field[field.len() - 1] == b'"'
     }
 }

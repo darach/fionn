@@ -38,7 +38,7 @@ full = ["numpy", "all-formats"]
 [dependencies]
 # PyO3 for Python bindings
 # Using abi3-py39 for broad compatibility (Python 3.9+)
-pyo3 = { version = "0.27", features = ["extension-module", "abi3-py39", "anyhow"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py39", "anyhow"] }
 
 # Internal fionn crates (all existing, unchanged)
 fionn = { path = "../fionn" }
@@ -78,14 +78,14 @@ ryu = "1.0"
 memchr = "2.7"
 
 # Optional NumPy support
-numpy = { version = "0.27", optional = true }
+numpy = { version = "0.29", optional = true }
 
 [dev-dependencies]
 # For Rust-side tests
 criterion = "0.8"
 
 [build-dependencies]
-pyo3-build-config = "0.28"
+pyo3-build-config = "0.29"
 
 # Inherit base lints from workspace, then override for PyO3 bindings
 [lints.rust]

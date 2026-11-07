@@ -132,6 +132,8 @@ bench-ci:
     cargo bench --bench format_benchmarks --all-features -- --noplot
     cargo bench --bench diff_patch_merge_crdt --all-features -- --noplot
     cargo bench --bench streaming_formats --all-features -- --noplot
+    cargo bench -p fionn-tape --bench span_bench -- --noplot
+    cargo bench -p fionn-cas --bench cas_bench --features "sha256 blake3 parallel" -- --noplot
 
 # =============================================================================
 # Coverage (requires cargo-llvm-cov)
@@ -1044,14 +1046,14 @@ install-dev-deps:
 # AFL Fuzzing (requires: cargo install cargo-afl)
 # -----------------------------------------------------------------------------
 
-# Build all AFL fuzz targets
+# Build all AFL fuzz targets (in the detached `fuzz/` crate)
 afl-build:
-    cargo afl build --release --features afl-fuzz --bin fuzz_tape
-    cargo afl build --release --features afl-fuzz --bin fuzz_path
-    cargo afl build --release --features afl-fuzz --bin fuzz_jsonl
-    cargo afl build --release --features afl-fuzz --bin fuzz_gron
-    cargo afl build --release --features afl-fuzz --bin fuzz_diff
-    cargo afl build --release --features afl-fuzz --bin fuzz_classify
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_tape
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_path
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_jsonl
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_gron
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_diff
+    cd fuzz && cargo afl build --release --features afl-fuzz --bin fuzz_classify
 
 # Run AFL fuzz target (usage: just afl-fuzz tape)
 afl-fuzz target:
@@ -1059,9 +1061,10 @@ afl-fuzz target:
     set -e
     export AFL_SKIP_CPUFREQ=1
     export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
-    mkdir -p fuzz/output/{{target}}
+    cd fuzz
+    mkdir -p output/{{target}}
     cargo afl build --release --features afl-fuzz --bin fuzz_{{target}}
-    cargo afl fuzz -i fuzz/corpus/{{target}} -o fuzz/output/{{target}} target/release/fuzz_{{target}}
+    cargo afl fuzz -i corpus/{{target}} -o output/{{target}} target/release/fuzz_{{target}}
 
 # Run AFL fuzz target for specified duration (usage: just afl-timed tape 5m)
 afl-timed target duration:
@@ -1069,9 +1072,10 @@ afl-timed target duration:
     set -e
     export AFL_SKIP_CPUFREQ=1
     export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
-    mkdir -p fuzz/output/{{target}}
+    cd fuzz
+    mkdir -p output/{{target}}
     cargo afl build --release --features afl-fuzz --bin fuzz_{{target}}
-    cargo afl fuzz -i fuzz/corpus/{{target}} -o fuzz/output/{{target}} -V {{duration}} target/release/fuzz_{{target}}
+    cargo afl fuzz -i corpus/{{target}} -o output/{{target}} -V {{duration}} target/release/fuzz_{{target}}
 
 # Quick AFL fuzz all targets (1 minute each)
 afl-quick:
@@ -1079,11 +1083,12 @@ afl-quick:
     set -e
     export AFL_SKIP_CPUFREQ=1
     export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+    cd fuzz
     for target in tape path jsonl gron diff classify; do
         echo "=== AFL fuzzing $target for 1 minute ==="
-        mkdir -p fuzz/output/$target
+        mkdir -p output/$target
         cargo afl build --release --features afl-fuzz --bin fuzz_$target
-        timeout 60 cargo afl fuzz -i fuzz/corpus/$target -o fuzz/output/$target target/release/fuzz_$target || true
+        timeout 60 cargo afl fuzz -i corpus/$target -o output/$target target/release/fuzz_$target || true
     done
     echo "=== AFL fuzz quick complete ==="
 

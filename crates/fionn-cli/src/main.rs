@@ -963,9 +963,7 @@ fn handle_merge(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // Check if all files are JSON for potential tape-based optimization
     let all_json = input_format == Format::Json
         && files[1..].iter().all(|f| {
-            fs::read(f)
-                .map(|c| resolve_input_format(args.from, Some(f), &c) == Format::Json)
-                .unwrap_or(false)
+            fs::read(f).is_ok_and(|c| resolve_input_format(args.from, Some(f), &c) == Format::Json)
         });
 
     // Only use tape-based merge for simple replace strategy (default behavior)

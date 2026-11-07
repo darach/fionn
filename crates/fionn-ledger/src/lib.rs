@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#![forbid(unsafe_code)]
+//! Durable, fenced compare-and-append over opaque records.
+//!
+//! This crate owns ledger mechanism, not service policy. [`LedgerStore`] is the
+//! provider boundary. [`DirectoryLedger`] is the local implementation. The
+//! [`object::ObjectLedger`] refinement uses one conditional mutable head and
+//! immutable content-addressed records. Both admit only committed, verified
+//! records to replay; staging or orphan residue is never authority.
+
+pub mod conformance;
+pub mod object;
+
+use fionn_cas::{Sha256Scheme, content_root};
+use fs2::FileExt;
+use std::fmt::{Display, Formatter};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const MAGIC: &[u8; 8] = b"FIONNLD1";
+const HEADER_LEN: usize = 64;
+const RECORD_SUFFIX: &str = ".record";
+const FENCE_SUFFIX: &str = ".fence";
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// A monotonic committed record position. Zero denotes an empty ledger.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cursor(pub u64);
+
+/// A monotonic writer generation. Only the current fence may append.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fence(pub u64);
+
+/// One verified committed record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// Position assigned by successful compare-and-append.
+    pub cursor: Cursor,
+    /// Writer generation that committed the record.
+    pub fence: Fence,
+    /// Content root of the opaque payload.
+    pub content_root: [u8; 32],
+    /// Opaque caller-owned bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Durable evidence returned after an append is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendReceipt {
+    /// Newly committed position.
+    pub cursor: Cursor,
+    /// Fence under which the append committed.
+    pub fence: Fence,
+    /// Content root of the committed payload.
+    pub content_root: [u8; 32],
+}
+
+/// Provider-neutral fenced ledger operations.
+pub trait LedgerStore: Send + Sync {
+    /// Read the current committed position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if durable state cannot be read or is corrupt.
+    fn head(&self) -> Result<Cursor, Error>;
+
+    /// Read the current writer fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if durable state cannot be read or is corrupt.
+    fn current_fence(&self) -> Result<Fence, Error>;
+
+    /// Advance the writer fence if `expected` is still current.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FenceConflict`] if another claimant won, or an I/O or
+    /// corruption error if the durable claim cannot be published.
+    fn claim_fence(&self, expected: Fence) -> Result<Fence, Error>;
+
+    /// Append `payload` only if both the cursor and writer fence still match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CursorConflict`] for a stale cursor,
+    /// [`Error::StaleFence`] for a stale writer, or an I/O or corruption error
+    /// if the record cannot be durably published.
+    fn compare_and_append(
+        &self,
+        expected: Cursor,
+        fence: Fence,
+        payload: &[u8],
+    ) -> Result<AppendReceipt, Error>;
+
+    /// Replay all verified records in cursor order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if durable state cannot be read, is non-contiguous, or
+    /// fails framing or content-root validation.
+    fn replay(&self) -> Result<Vec<Record>, Error>;
+
+    /// Verified records after `after`, at most `limit` of them, in cursor order.
+    ///
+    /// The same per-record framing and content-root validation `replay` performs, over
+    /// the window asked for instead of over the whole ledger. A reader that wants the
+    /// last hundred entries of a hundred-thousand-entry tape should pay for a hundred,
+    /// and through `replay` it paid for all of them — on every call.
+    ///
+    /// The default implementation is `replay` plus a slice, which is correct for stores
+    /// that cannot seek. `DirectoryLedger` overrides it.
+    ///
+    /// # Errors
+    ///
+    /// As [`LedgerStore::replay`], for the records actually read.
+    fn read_after(&self, after: Cursor, limit: usize) -> Result<Vec<Record>, Error> {
+        Ok(self
+            .replay()?
+            .into_iter()
+            .filter(|r| r.cursor.0 > after.0)
+            .take(limit)
+            .collect())
+    }
+}
+
+/// Local filesystem implementation of [`LedgerStore`].
+///
+/// ## Why the positions are cached
+///
+/// `head` and `current_fence` were each a full directory walk, and `current_fence`
+/// additionally read the *content* of every fence marker to check it against its name.
+/// Both run inside `compare_and_append`, so the cost of appending one record grew with
+/// the number of records already appended — quadratic over a ledger's life. On a tape of
+/// 26k records and 4k fences that is ~30k directory entries plus 4k file reads for a
+/// single append, which measured at ~1.3s each and made the writer the slowest thing in
+/// any process using it.
+///
+/// The integrity those scans provide is kept, and moved to where it belongs: `open`
+/// already replays and validates the whole ledger, so the positions are correct when
+/// they are first cached. Afterwards they are maintained incrementally — and before any
+/// cached position is trusted, one `stat` asks whether a successor exists. If another
+/// process appended or claimed behind our back the successor is there, the cache is
+/// dropped, and the full scan runs exactly as before. So a concurrent writer is still
+/// detected; it is simply no longer assumed on every call.
+#[derive(Debug)]
+pub struct DirectoryLedger {
+    root: PathBuf,
+    lock: File,
+    /// Last known append position. Only ever read under `with_lock`.
+    head: Mutex<Option<u64>>,
+    /// Last known writer fence. Only ever read under `with_lock`.
+    fence: Mutex<Option<u64>>,
+    /// Outcome of the full content verification, which runs in the background.
+    verification: Arc<Mutex<Verification>>,
+}
+
+/// Whether every committed record has been read back and checked.
+///
+/// `open` used to do this inline: read and content-verify every record before returning.
+/// That is O(the whole ledger) on every process start — 0.30s at 30k records and 176 MB,
+/// growing without bound — and it was paid by a command whose job was to print ten rows.
+///
+/// What `open` still does synchronously is the STRUCTURAL check: the record and fence
+/// sequences are contiguous, start at one, and contain nothing that is not a numbered
+/// entry. That is a directory listing, it is bounded by the number of files rather than
+/// their contents, and it is what catches a truncated or tampered-with *directory*.
+///
+/// The per-record content check — framing and Merkle content root — still happens on
+/// every record anyone actually reads, in `read_record`. So a reader never trusts an
+/// unverified body. What moved to the background is only the sweep over records nobody
+/// asked for, and `verification()` reports how that sweep went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verification {
+    /// Still sweeping.
+    Pending,
+    /// Every record read back and checked.
+    Verified {
+        /// How many records were verified.
+        records: usize,
+    },
+    /// A record failed to read back or failed its content root.
+    Failed {
+        /// What went wrong, rendered.
+        reason: String,
+    },
+}
+
+impl DirectoryLedger {
+    /// Open or initialize a directory ledger and validate committed state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when directories or the lock cannot be opened, or when
+    /// committed fence or record state is corrupt.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join("records")).map_err(Error::Io)?;
+        fs::create_dir_all(root.join("fences")).map_err(Error::Io)?;
+        fs::create_dir_all(root.join("staging")).map_err(Error::Io)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("lock"))
+            .map_err(Error::Io)?;
+        let verification = Arc::new(Mutex::new(Verification::Pending));
+        let ledger = Self {
+            root,
+            lock,
+            head: Mutex::new(None),
+            fence: Mutex::new(None),
+            verification: Arc::clone(&verification),
+        };
+        // Structural, synchronous, bounded by the file COUNT: both sequences are
+        // contiguous from one and hold nothing unnumbered. `head_locked` and
+        // `current_fence_locked` each run `numbered_entries`, which is that check.
+        ledger.with_lock(|| {
+            ledger.current_fence_locked()?;
+            ledger.head_locked().map(|_| ())
+        })?;
+        // Content, in the background. A failure here is reported through
+        // `verification()`, not by refusing to open — the caller may well be trying to
+        // read the ledger in order to find out what went wrong with it.
+        let records = ledger.records_path();
+        std::thread::Builder::new()
+            .name("ledger-verify".into())
+            .spawn(move || {
+                let outcome = match verify_records(&records) {
+                    Ok(n) => Verification::Verified { records: n },
+                    Err(error) => Verification::Failed {
+                        reason: format!("{error:?}"),
+                    },
+                };
+                if let Ok(mut slot) = verification.lock() {
+                    *slot = outcome;
+                }
+            })
+            .ok();
+        Ok(ledger)
+    }
+
+    /// How the background content verification went.
+    ///
+    /// `Pending` until the sweep finishes. A caller that genuinely needs every record
+    /// checked before it proceeds should poll this, or call `replay`, which verifies
+    /// each record it returns.
+    #[must_use]
+    pub fn verification(&self) -> Verification {
+        self.verification
+            .lock()
+            .map_or(Verification::Pending, |v| v.clone())
+    }
+
+    /// Filesystem root containing committed and staging namespaces.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn with_lock<T>(&self, operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        self.lock.lock_exclusive().map_err(Error::Io)?;
+        let result = operation();
+        let unlock = FileExt::unlock(&self.lock).map_err(Error::Io);
+        match (result, unlock) {
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(value), Ok(())) => Ok(value),
+        }
+    }
+
+    fn records_path(&self) -> PathBuf {
+        self.root.join("records")
+    }
+
+    fn fences_path(&self) -> PathBuf {
+        self.root.join("fences")
+    }
+
+    /// Whether a numbered entry exists one past `position` — the single `stat` that
+    /// tells us whether anyone else has moved the ledger since we last looked.
+    fn successor_exists(dir: &Path, name: String) -> bool {
+        dir.join(name).exists()
+    }
+
+    fn current_fence_locked(&self) -> Result<Fence, Error> {
+        let path = self.fences_path();
+        let cached = *self.fence.lock().expect("fence cache poisoned");
+        if let Some(cached) = cached
+            && !Self::successor_exists(&path, fence_name(Fence(cached + 1)))
+        {
+            return Ok(Fence(cached));
+        }
+        let sequence = numbered_entries(&path, FENCE_SUFFIX)?;
+        for token in &sequence {
+            let marker = fs::read(path.join(fence_name(Fence(*token)))).map_err(Error::Io)?;
+            if marker != token.to_le_bytes() {
+                return Err(Error::Corrupt {
+                    path: path.join(fence_name(Fence(*token))),
+                    reason: "fence marker content does not match its name".into(),
+                });
+            }
+        }
+        let current = sequence.last().copied().unwrap_or(0);
+        *self.fence.lock().expect("fence cache poisoned") = Some(current);
+        Ok(Fence(current))
+    }
+
+    fn head_locked(&self) -> Result<Cursor, Error> {
+        let path = self.records_path();
+        let cached = *self.head.lock().expect("head cache poisoned");
+        if let Some(cached) = cached
+            && !Self::successor_exists(&path, record_name(Cursor(cached + 1)))
+        {
+            return Ok(Cursor(cached));
+        }
+        let sequence = numbered_entries(&path, RECORD_SUFFIX)?;
+        let head = sequence.last().copied().unwrap_or(0);
+        *self.head.lock().expect("head cache poisoned") = Some(head);
+        Ok(Cursor(head))
+    }
+
+    fn replay_locked(&self) -> Result<Vec<Record>, Error> {
+        let path = self.records_path();
+        let sequence = numbered_entries(&path, RECORD_SUFFIX)?;
+        sequence
+            .into_iter()
+            .map(|cursor| read_record(&path.join(record_name(Cursor(cursor))), Cursor(cursor)))
+            .collect()
+    }
+
+    fn publish(&self, kind: &str, destination: &Path, bytes: &[u8]) -> Result<(), Error> {
+        let staging = self.root.join("staging");
+        let (stage_path, mut stage_file) = loop {
+            let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{kind}-{}-{nonce}", std::process::id());
+            let path = staging.join(name);
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
+        };
+        stage_file.write_all(bytes).map_err(Error::Io)?;
+        stage_file.sync_all().map_err(Error::Io)?;
+        fs::hard_link(&stage_path, destination).map_err(Error::Io)?;
+        sync_directory(destination.parent().ok_or_else(|| Error::Corrupt {
+            path: destination.to_path_buf(),
+            reason: "published path has no parent".into(),
+        })?)?;
+        fs::remove_file(stage_path).map_err(Error::Io)?;
+        sync_directory(&staging)
+    }
+}
+
+impl LedgerStore for DirectoryLedger {
+    fn head(&self) -> Result<Cursor, Error> {
+        self.with_lock(|| self.head_locked())
+    }
+
+    fn current_fence(&self) -> Result<Fence, Error> {
+        self.with_lock(|| self.current_fence_locked())
+    }
+
+    fn claim_fence(&self, expected: Fence) -> Result<Fence, Error> {
+        self.with_lock(|| {
+            let actual = self.current_fence_locked()?;
+            if actual != expected {
+                return Err(Error::FenceConflict { expected, actual });
+            }
+            let claimed = Fence(expected.0.checked_add(1).ok_or(Error::FenceOverflow)?);
+            let destination = self.fences_path().join(fence_name(claimed));
+            self.publish("fence", &destination, &claimed.0.to_le_bytes())?;
+            *self.fence.lock().expect("fence cache poisoned") = Some(claimed.0);
+            Ok(claimed)
+        })
+    }
+
+    fn compare_and_append(
+        &self,
+        expected: Cursor,
+        fence: Fence,
+        payload: &[u8],
+    ) -> Result<AppendReceipt, Error> {
+        self.with_lock(|| {
+            let current = self.current_fence_locked()?;
+            if fence != current {
+                return Err(Error::StaleFence {
+                    supplied: fence,
+                    current,
+                });
+            }
+            let actual = self.head_locked()?;
+            if actual != expected {
+                return Err(Error::CursorConflict { expected, actual });
+            }
+            let cursor = Cursor(expected.0.checked_add(1).ok_or(Error::CursorOverflow)?);
+            let (encoded, root) = encode_record(cursor, fence, payload)?;
+            let destination = self.records_path().join(record_name(cursor));
+            self.publish("record", &destination, &encoded)?;
+            *self.head.lock().expect("head cache poisoned") = Some(cursor.0);
+            Ok(AppendReceipt {
+                cursor,
+                fence,
+                content_root: root,
+            })
+        })
+    }
+
+    fn replay(&self) -> Result<Vec<Record>, Error> {
+        self.with_lock(|| self.replay_locked())
+    }
+
+    fn read_after(&self, after: Cursor, limit: usize) -> Result<Vec<Record>, Error> {
+        self.with_lock(|| {
+            // One record per file, named by cursor, so the window is addressable
+            // directly. No directory walk and no read of anything outside it.
+            let head = self.head_locked()?.0;
+            let path = self.records_path();
+            let mut out = Vec::new();
+            let mut cursor = after.0.saturating_add(1);
+            while cursor <= head && out.len() < limit {
+                out.push(read_record(
+                    &path.join(record_name(Cursor(cursor))),
+                    Cursor(cursor),
+                )?);
+                cursor += 1;
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// A durable ledger error or rejected conditional operation.
+#[derive(Debug)]
+pub enum Error {
+    /// The expected append position was no longer current.
+    CursorConflict {
+        /// Caller-observed position.
+        expected: Cursor,
+        /// Durable position at the linearization point.
+        actual: Cursor,
+    },
+    /// The expected fence was no longer current during a claim.
+    FenceConflict {
+        /// Caller-observed fence.
+        expected: Fence,
+        /// Durable fence at the linearization point.
+        actual: Fence,
+    },
+    /// An append supplied a fence that no longer owns the ledger.
+    StaleFence {
+        /// Fence supplied by the writer.
+        supplied: Fence,
+        /// Fence owning the ledger at the linearization point.
+        current: Fence,
+    },
+    /// A committed file failed structural or content validation.
+    Corrupt {
+        /// Durable path that failed validation.
+        path: PathBuf,
+        /// Human-readable failed condition.
+        reason: String,
+    },
+    /// No successor cursor can be represented.
+    CursorOverflow,
+    /// No successor fence can be represented.
+    FenceOverflow,
+    /// Filesystem operation failed.
+    Io(std::io::Error),
+    /// A conditional object-store adapter failed.
+    ObjectStore(object::StoreError),
+    /// A conditional object-store operation may have committed, but its
+    /// outcome could not be recovered safely.
+    IndeterminateObjectStore {
+        /// Operation whose linearization point could not be established.
+        operation: &'static str,
+        /// Provider adapter failure that obscured the outcome.
+        source: object::StoreError,
+    },
+    /// A committed object failed structural or content validation.
+    ObjectCorrupt {
+        /// Provider-neutral object key.
+        key: String,
+        /// Human-readable failed condition.
+        reason: String,
+    },
+    /// Conditional head updates repeatedly lost to concurrent writers.
+    Contention,
+}
+
+impl Display for Error {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CursorConflict { expected, actual } => write!(
+                formatter,
+                "cursor conflict: expected {}, actual {}",
+                expected.0, actual.0
+            ),
+            Self::FenceConflict { expected, actual } => write!(
+                formatter,
+                "fence conflict: expected {}, actual {}",
+                expected.0, actual.0
+            ),
+            Self::StaleFence { supplied, current } => write!(
+                formatter,
+                "stale fence: supplied {}, current {}",
+                supplied.0, current.0
+            ),
+            Self::Corrupt { path, reason } => {
+                write!(formatter, "corrupt ledger at {}: {reason}", path.display())
+            }
+            Self::CursorOverflow => formatter.write_str("ledger cursor overflow"),
+            Self::FenceOverflow => formatter.write_str("ledger fence overflow"),
+            Self::Io(error) => write!(formatter, "ledger I/O error: {error}"),
+            Self::ObjectStore(error) => write!(formatter, "object-store error: {error}"),
+            Self::IndeterminateObjectStore { operation, source } => write!(
+                formatter,
+                "indeterminate object-store {operation}: {source}"
+            ),
+            Self::ObjectCorrupt { key, reason } => {
+                write!(formatter, "corrupt ledger object {key}: {reason}")
+            }
+            Self::Contention => formatter.write_str("ledger head remained contended"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Read every committed record back and check it. Runs off the hot path.
+///
+/// Deliberately does NOT take the ledger's file lock. A record is published by atomic
+/// rename, so a reader sees a given record either whole or not at all, and a record never
+/// changes once published — content-addressing is the guarantee that makes this safe. A
+/// verification that blocked every writer for the length of the sweep would have been the
+/// same stall it was moved off the hot path to avoid.
+fn verify_records(path: &Path) -> Result<usize, Error> {
+    let sequence = numbered_entries(path, RECORD_SUFFIX)?;
+    let mut verified = 0;
+    for cursor in sequence {
+        match read_record(&path.join(record_name(Cursor(cursor))), Cursor(cursor)) {
+            Ok(_) => verified += 1,
+            // A record appended after the listing is not a failure; it simply was not
+            // part of the set being swept.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(verified)
+}
+
+fn numbered_entries(path: &Path, suffix: &str) -> Result<Vec<u64>, Error> {
+    let mut sequence = Vec::new();
+    for entry in fs::read_dir(path).map_err(Error::Io)? {
+        let entry = entry.map_err(Error::Io)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Corrupt {
+                path: entry.path(),
+                reason: "entry name is not UTF-8".into(),
+            })?;
+        let stem = name.strip_suffix(suffix).ok_or_else(|| Error::Corrupt {
+            path: entry.path(),
+            reason: format!("entry does not end in {suffix}"),
+        })?;
+        let value = stem.parse::<u64>().map_err(|_| Error::Corrupt {
+            path: entry.path(),
+            reason: "entry name is not a decimal sequence number".into(),
+        })?;
+        sequence.push(value);
+    }
+    sequence.sort_unstable();
+    for (index, actual) in sequence.iter().enumerate() {
+        let expected = u64::try_from(index)
+            .map_err(|_| Error::CursorOverflow)?
+            .checked_add(1)
+            .ok_or(Error::CursorOverflow)?;
+        if *actual != expected {
+            return Err(Error::Corrupt {
+                path: path.to_path_buf(),
+                reason: format!("non-contiguous sequence: expected {expected}, found {actual}"),
+            });
+        }
+    }
+    Ok(sequence)
+}
+
+fn encode_record(
+    cursor: Cursor,
+    fence: Fence,
+    payload: &[u8],
+) -> Result<(Vec<u8>, [u8; 32]), Error> {
+    let root = content_root(&Sha256Scheme, [payload]).ok_or_else(|| Error::Corrupt {
+        path: PathBuf::new(),
+        reason: "one-leaf content root was absent".into(),
+    })?;
+    let length = u64::try_from(payload.len()).map_err(|_| Error::CursorOverflow)?;
+    let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
+    encoded.extend_from_slice(MAGIC);
+    encoded.extend_from_slice(&cursor.0.to_le_bytes());
+    encoded.extend_from_slice(&fence.0.to_le_bytes());
+    encoded.extend_from_slice(&length.to_le_bytes());
+    encoded.extend_from_slice(&root);
+    encoded.extend_from_slice(payload);
+    Ok((encoded, root))
+}
+
+fn read_record(path: &Path, expected: Cursor) -> Result<Record, Error> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(Error::Io)?
+        .read_to_end(&mut bytes)
+        .map_err(Error::Io)?;
+    if bytes.len() < HEADER_LEN || &bytes[..MAGIC.len()] != MAGIC {
+        return corrupt(path, "invalid or truncated record header");
+    }
+    let cursor = Cursor(read_u64(&bytes, 8));
+    let fence = Fence(read_u64(&bytes, 16));
+    let payload_length = usize::try_from(read_u64(&bytes, 24)).map_err(|_| Error::Corrupt {
+        path: path.to_path_buf(),
+        reason: "payload length is not representable".into(),
+    })?;
+    if cursor != expected {
+        return corrupt(path, "record cursor does not match its name");
+    }
+    if bytes.len() != HEADER_LEN + payload_length {
+        return corrupt(path, "record payload length does not match header");
+    }
+    let mut stored_root = [0_u8; 32];
+    stored_root.copy_from_slice(&bytes[32..HEADER_LEN]);
+    let payload = bytes[HEADER_LEN..].to_vec();
+    let actual_root = content_root(&Sha256Scheme, [&payload]).ok_or_else(|| Error::Corrupt {
+        path: path.to_path_buf(),
+        reason: "one-leaf content root was absent".into(),
+    })?;
+    if stored_root != actual_root {
+        return corrupt(path, "record content root does not match payload");
+    }
+    Ok(Record {
+        cursor,
+        fence,
+        content_root: stored_root,
+        payload,
+    })
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    let mut encoded = [0_u8; 8];
+    encoded.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(encoded)
+}
+
+fn corrupt<T>(path: &Path, reason: &str) -> Result<T, Error> {
+    Err(Error::Corrupt {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    })
+}
+
+fn record_name(cursor: Cursor) -> String {
+    format!("{:020}{RECORD_SUFFIX}", cursor.0)
+}
+
+fn fence_name(fence: Fence) -> String {
+    format!("{:020}{FENCE_SUFFIX}", fence.0)
+}
+
+fn sync_directory(path: &Path) -> Result<(), Error> {
+    File::open(path)
+        .map_err(Error::Io)?
+        .sync_all()
+        .map_err(Error::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    static TEST_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    fn test_path(label: &str) -> PathBuf {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "fionn-ledger-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    fn open_test(label: &str) -> (PathBuf, DirectoryLedger, Fence) {
+        let path = test_path(label);
+        let ledger = DirectoryLedger::open(&path).unwrap();
+        let fence = ledger.claim_fence(Fence(0)).unwrap();
+        (path, ledger, fence)
+    }
+
+    /// The background sweep must actually read the bodies, or moving it off the hot path
+    /// would have quietly traded the guarantee away rather than relocating it.
+    #[test]
+    fn background_verification_reports_a_tampered_record() {
+        let (path, ledger, fence) = open_test("verify-tamper");
+        ledger
+            .compare_and_append(Cursor(0), fence, b"first")
+            .unwrap();
+        ledger
+            .compare_and_append(Cursor(1), fence, b"second")
+            .unwrap();
+        drop(ledger);
+
+        // Clean: the sweep sees both and says so.
+        let good = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(settled(&good), Verification::Verified { records: 2 });
+
+        // Tampered: a byte of a committed body is changed on disk. `open` still
+        // succeeds -- the directory is structurally intact -- and the sweep reports it.
+        let record = path.join("records").join(record_name(Cursor(2)));
+        let mut bytes = fs::read(&record).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&record, &bytes).unwrap();
+
+        let bad = DirectoryLedger::open(&path).unwrap();
+        match settled(&bad) {
+            Verification::Failed { .. } => {}
+            other => panic!("tampering went unreported: {other:?}"),
+        }
+        // And a READ of that record refuses on the spot, background sweep or not.
+        assert!(bad.read_after(Cursor(1), 1).is_err());
+
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// Wait for the background sweep to finish.
+    fn settled(ledger: &DirectoryLedger) -> Verification {
+        for _ in 0..400 {
+            let v = ledger.verification();
+            if v != Verification::Pending {
+                return v;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("verification never settled")
+    }
+
+    #[test]
+    fn append_reopens_and_verifies_content() {
+        let (path, ledger, fence) = open_test("reopen");
+        let receipt = ledger
+            .compare_and_append(Cursor(0), fence, b"first")
+            .unwrap();
+        assert_eq!(receipt.cursor, Cursor(1));
+        drop(ledger);
+
+        let recovered = DirectoryLedger::open(&path).unwrap();
+        let records = recovered.replay().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, b"first");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn compare_and_append_rejects_stale_cursor() {
+        let (path, ledger, fence) = open_test("cursor");
+        ledger
+            .compare_and_append(Cursor(0), fence, b"first")
+            .unwrap();
+        assert!(matches!(
+            ledger.compare_and_append(Cursor(0), fence, b"second"),
+            Err(Error::CursorConflict {
+                expected: Cursor(0),
+                actual: Cursor(1)
+            })
+        ));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn later_claim_fences_the_previous_writer() {
+        let (path, ledger, first) = open_test("fence");
+        let second = ledger.claim_fence(first).unwrap();
+        assert!(matches!(
+            ledger.compare_and_append(Cursor(0), first, b"stale"),
+            Err(Error::StaleFence {
+                supplied,
+                current
+            }) if supplied == first && current == second
+        ));
+        ledger
+            .compare_and_append(Cursor(0), second, b"current")
+            .unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn only_one_contender_commits_an_observed_head() {
+        let (path, ledger, fence) = open_test("contenders");
+        drop(ledger);
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for payload in [b"left".as_slice(), b"right".as_slice()] {
+            let thread_path = path.clone();
+            let thread_barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let contender = DirectoryLedger::open(thread_path).unwrap();
+                thread_barrier.wait();
+                contender.compare_and_append(Cursor(0), fence, payload)
+            }));
+        }
+        barrier.wait();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            DirectoryLedger::open(&path).unwrap().head().unwrap(),
+            Cursor(1)
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn staging_residue_is_not_replayed() {
+        let (path, ledger, _fence) = open_test("residue");
+        fs::write(path.join("staging/orphan"), b"partial").unwrap();
+        assert_eq!(ledger.replay().unwrap(), Vec::<Record>::new());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn corrupt_committed_payload_is_rejected() {
+        let (path, ledger, fence) = open_test("corrupt");
+        ledger
+            .compare_and_append(Cursor(0), fence, b"sound")
+            .unwrap();
+        let record_path = path.join("records").join(record_name(Cursor(1)));
+        let mut bytes = fs::read(&record_path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(record_path, bytes).unwrap();
+        assert!(matches!(ledger.replay(), Err(Error::Corrupt { .. })));
+        fs::remove_dir_all(path).unwrap();
+    }
+}

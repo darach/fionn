@@ -18,16 +18,25 @@ path = "src/lib.rs"
 
 [features]
 default = []
-yaml = ["fionn-simd/yaml"]
-toml = ["fionn-simd/toml"]
-csv = ["fionn-simd/csv"]
-ison = ["fionn-simd/ison"]
-toon = ["fionn-simd/toon"]
+# Format features propagate to BOTH the SIMD parsers (fionn-simd, incl. its
+# `transform` module) and the streaming DSON modules (fionn-stream::*_dson).
+yaml = ["fionn-simd/yaml", "fionn-stream/yaml"]
+toml = ["fionn-simd/toml", "fionn-stream/toml"]
+csv = ["fionn-simd/csv", "fionn-stream/csv"]
+ison = ["fionn-simd/ison", "fionn-stream/ison"]
+toon = ["fionn-simd/toon", "fionn-stream/toon"]
 all-formats = ["yaml", "toml", "csv", "ison", "toon"]
+# Enable the SHA-256 `HashScheme` helper in the re-exported `fionn::cas`.
+cas-sha256 = ["fionn-cas/sha256"]
+# Enable the Ed25519 `SignatureScheme` in the re-exported `fionn::sig`.
+sig-ed25519 = ["fionn-sig/ed25519"]
 
 [dependencies]
 fionn-core = { path = "../fionn-core", version = "0.3.0-rc3" }
 fionn-tape = { path = "../fionn-tape", version = "0.3.0-rc3" }
+fionn-ledger = { path = "../fionn-ledger", version = "0.3.0-rc3" }
+fionn-cas = { path = "../fionn-cas", version = "0.3.0-rc3" }
+fionn-sig = { path = "../fionn-sig", version = "0.3.0-rc3" }
 fionn-simd = { path = "../fionn-simd", version = "0.3.0-rc3" }
 fionn-ops = { path = "../fionn-ops", version = "0.3.0-rc3" }
 fionn-stream = { path = "../fionn-stream", version = "0.3.0-rc3" }
@@ -144,21 +153,25 @@ path = "../../benches/tape_source_benchmark.rs"
 name = "skip_selectivity_benchmark"
 harness = false
 path = "../../benches/skip_selectivity_benchmark.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "cross_format_skip"
 harness = false
 path = "../../benches/cross_format_skip.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "tape_to_tape"
 harness = false
 path = "../../benches/tape_to_tape.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "memory_profile"
 harness = false
 path = "../../benches/memory_profile.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "diff_patch_merge_crdt"
@@ -179,6 +192,7 @@ path = "../../benches/real_world_datasets.rs"
 name = "cross_format_ops"
 harness = false
 path = "../../benches/cross_format_ops.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "schema_validation"
@@ -189,6 +203,7 @@ path = "../../benches/schema_validation.rs"
 name = "dson_matrix_bench"
 harness = false
 path = "../../benches/dson_matrix_bench.rs"
+required-features = ["all-formats"]
 
 [[bench]]
 name = "skip_parsing_advantage"

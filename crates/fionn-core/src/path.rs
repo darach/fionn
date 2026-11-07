@@ -125,6 +125,24 @@ const SIMD_AVX2_THRESHOLD: usize = 128;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const SIMD_AVX512_THRESHOLD: usize = 256;
 
+/// If the content of a `[...]` segment is a `JSONPath` quoted key (`"key"` or
+/// `'key'`), return the unquoted inner bytes — that segment addresses a literal
+/// object member, not an array index. Kubernetes annotation/label keys contain
+/// dots and slashes (`app.kubernetes.io/name`, `kubeless.io/template-hash`) and
+/// are otherwise unreachable, because a dotted path splits them at every `.`
+/// (KBL-137). Anything else (bare digits) stays an array index.
+#[inline]
+fn bracket_quoted_key(inner: &[u8]) -> Option<&[u8]> {
+    if inner.len() >= 2
+        && ((inner[0] == b'"' && inner[inner.len() - 1] == b'"')
+            || (inner[0] == b'\'' && inner[inner.len() - 1] == b'\''))
+    {
+        Some(&inner[1..inner.len() - 1])
+    } else {
+        None
+    }
+}
+
 /// Baseline scalar JSON path parser.
 #[inline]
 #[must_use]
@@ -162,8 +180,14 @@ pub fn parse_baseline(path: &str) -> Vec<PathComponent> {
                 if let Some(rel_end) = end_rel {
                     let end = start + rel_end;
                     let index_str = &bytes[start..end];
-                    let index = parse_usize(index_str);
-                    components.push(PathComponent::ArrayIndex(index));
+                    if let Some(key) = bracket_quoted_key(index_str) {
+                        components.push(PathComponent::Field(
+                            String::from_utf8_lossy(key).into_owned(),
+                        ));
+                    } else {
+                        let index = parse_usize(index_str);
+                        components.push(PathComponent::ArrayIndex(index));
+                    }
                     current_start = end + 1;
                     i = end + 1;
                 } else {
@@ -216,8 +240,14 @@ pub fn parse_original(path: &str) -> Vec<PathComponent> {
 
                 if end < bytes.len() {
                     let index_str = &bytes[start..end];
-                    let index = parse_usize(index_str);
-                    components.push(PathComponent::ArrayIndex(index));
+                    if let Some(key) = bracket_quoted_key(index_str) {
+                        components.push(PathComponent::Field(
+                            String::from_utf8_lossy(key).into_owned(),
+                        ));
+                    } else {
+                        let index = parse_usize(index_str);
+                        components.push(PathComponent::ArrayIndex(index));
+                    }
                     current_start = end + 1;
                 }
             }
@@ -314,8 +344,13 @@ pub fn parse_simd_ref_into<'a>(path: &'a str, components: &mut Vec<PathComponent
                 };
                 if let Some(end) = end {
                     let index_str = &bytes[start..end];
-                    let index = parse_usize(index_str);
-                    components.push(PathComponentRef::ArrayIndex(index));
+                    if let Some(key) = bracket_quoted_key(index_str) {
+                        let key = std::str::from_utf8(key).unwrap_or("");
+                        components.push(PathComponentRef::Field(key));
+                    } else {
+                        let index = parse_usize(index_str);
+                        components.push(PathComponentRef::ArrayIndex(index));
+                    }
                     current_start = end + 1;
                     i = end + 1;
                 } else {
@@ -375,8 +410,13 @@ fn parse_simd_ranges(path: &str, components: &mut Vec<PathComponentRange>) {
                 };
                 if let Some(end) = end {
                     let index_str = &bytes[start..end];
-                    let index = parse_usize(index_str);
-                    components.push(PathComponentRange::ArrayIndex(index));
+                    if bracket_quoted_key(index_str).is_some() {
+                        // Quoted key: the field is the inner span, quotes excluded.
+                        components.push(PathComponentRange::Field(start + 1..end - 1));
+                    } else {
+                        let index = parse_usize(index_str);
+                        components.push(PathComponentRange::ArrayIndex(index));
+                    }
                     current_start = end + 1;
                     i = end + 1;
                 } else {

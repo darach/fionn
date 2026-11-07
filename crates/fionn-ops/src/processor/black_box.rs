@@ -1019,12 +1019,10 @@ impl BlackBoxProcessor {
                 let json_value = Self::operation_value_to_json(op_value);
                 let parsed = self.path_cache.get_or_parse(path);
                 Self::set_path_in_value_parsed(value, &parsed, &json_value);
-                Ok(())
             }
             DsonOperation::FieldDelete { path } => {
                 let parsed = self.path_cache.get_or_parse(path);
                 Self::delete_path_from_value_parsed(value, &parsed);
-                Ok(())
             }
             // For other operations, fall back to tape-based processing
             _ => {
@@ -1038,9 +1036,9 @@ impl BlackBoxProcessor {
                 *value = serde_json::from_str(&self.generate_output()?).map_err(|e| {
                     fionn_core::DsonError::ParseError(format!("JSON parse error: {e}"))
                 })?;
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Apply operation directly to `serde_json::Value` using cached parsed paths.

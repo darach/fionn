@@ -114,6 +114,9 @@ If you only need 3 fields from 50, why parse all 50? Why allocate memory for dat
 - **CRDT Sync**: Delta-state CRDTs for distributed JSON synchronization
 - **Query Language**: jq-like expressions for filtering and transformation
 - **Format Conversion**: JSON, YAML, TOML, CSV interconversion
+- **Byte-offset Spans**: `value_span` locates a value's literal `[start, end)` byte range in the source (parse-free scan; SIMD string skipping); `locate` returns span + decoded value in one pass; `locate_trie` resolves many paths in a single shared-prefix walk
+- **Content Addressing**: `fionn-cas` — canonical Merkle root (RFC 6962 / Certificate Transparency compatible) + inclusion proofs over opaque leaves, generic over the hash (no crypto dep by default); `Mmr` for append-only streaming
+- **Signatures**: `fionn-sig` — detached signatures over opaque messages, generic over the algorithm (Ed25519 behind a feature; no crypto dep by default) for non-repudiation of content roots
 
 ## Installation
 

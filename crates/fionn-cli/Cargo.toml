@@ -25,43 +25,10 @@ doc = false
 name = "simd-gron"
 path = "src/simd_gron.rs"
 
-[[bin]]
-name = "fuzz_tape"
-path = "../../fuzz/targets/fuzz_tape.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_diff"
-path = "../../fuzz/targets/fuzz_diff.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_gron"
-path = "../../fuzz/targets/fuzz_gron.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_classify"
-path = "../../fuzz/targets/fuzz_classify.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_path"
-path = "../../fuzz/targets/fuzz_path.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_jsonl"
-path = "../../fuzz/targets/fuzz_jsonl.rs"
-required-features = ["afl-fuzz"]
-
-[[bin]]
-name = "fuzz_formats"
-path = "../../fuzz/targets/fuzz_formats.rs"
-required-features = ["afl-fuzz", "all-formats"]
+# AFL fuzz targets live in the detached `fuzz/` crate (built via `cargo afl`),
+# so they are not part of the main workspace build. See `just afl-build`.
 
 [features]
-afl-fuzz = ["dep:afl"]
 yaml = ["fionn-simd/yaml", "fionn-stream/yaml", "dep:serde_yaml"]
 toml = ["fionn-simd/toml", "fionn-stream/toml", "dep:toml_crate"]
 csv = ["fionn-simd/csv", "fionn-stream/csv", "dep:csv"]
@@ -84,9 +51,8 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 memchr = "2.7"
-afl = { version = "0.17", optional = true }
 serde_yaml = { version = "0.9", optional = true }
-toml_crate = { package = "toml", version = "0.9", optional = true }
+toml_crate = { package = "toml", version = "1.1", optional = true }
 csv = { version = "1.3", optional = true }
 
 [lints]

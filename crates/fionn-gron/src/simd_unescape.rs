@@ -377,7 +377,7 @@ type DecodeResult = (usize, [u8; 4], usize);
 /// Returns (`bytes_consumed`, `decoded_bytes`, `decoded_byte_count`).
 #[inline]
 fn decode_escape(bytes: &[u8]) -> Result<DecodeResult, UnescapeError> {
-    debug_assert!(bytes[0] == b'\\');
+    debug_assert_eq!(bytes[0], b'\\');
 
     if bytes.len() < 2 {
         return Err(UnescapeError::TruncatedEscape);

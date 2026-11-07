@@ -665,11 +665,11 @@ impl OperationOptimizer {
                 DsonOperation::FieldDelete { path: del_path } if del_path == path => {
                     saw_delete = true;
                 }
-                DsonOperation::FieldAdd { path: add_path, .. } if add_path == path => {
-                    // If we see an add after a delete, it's not redundant
-                    if saw_delete {
-                        return false;
-                    }
+                DsonOperation::FieldAdd { path: add_path, .. }
+                    if add_path == path && saw_delete =>
+                {
+                    // An add after a delete makes the delete nonredundant.
+                    return false;
                 }
                 _ => {}
             }

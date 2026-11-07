@@ -11,7 +11,7 @@ pub struct ScalarSkip;
 
 impl ScalarSkip {
     /// Skip a container (object or array)
-    fn skip_container(input: &[u8], open: u8, close: u8) -> Option<SkipResult> {
+    const fn skip_container(input: &[u8], open: u8, close: u8) -> Option<SkipResult> {
         let mut depth: usize = 1;
         let mut i: usize = 0;
         let mut in_string = false;

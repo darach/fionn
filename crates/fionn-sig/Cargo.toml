@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "fionn-sig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Detached digital signatures over opaque messages, generic over the algorithm (mechanism only)"
+readme = "README.md"
+keywords = ["signature", "ed25519", "non-repudiation", "crypto"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+ed25519-dalek = { version = "2", optional = true }
+# Apache-2.0/MIT, as the no-GPL rule requires. `ecdsa` brings the signature traits.
+p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa", "std"] }
+
+[features]
+default = []
+# Optional concrete `Ed25519Scheme`. Off by default so the crate carries no
+# cryptographic dependency unless a caller explicitly opts in.
+ed25519 = ["dep:ed25519-dalek"]
+# Optional concrete `EcdsaP256Scheme`. Off by default, same rule as ed25519.
+#
+# Exists because an HSM will not hand over a private key, and AWS KMS signs ECDSA and RSA
+# but NOT Ed25519 — so a provider key that never leaves the device cannot be Ed25519.
+# Verification is the half that must live here; signing happens in the HSM.
+p256 = ["dep:p256"]
+
+[lints]
+workspace = true

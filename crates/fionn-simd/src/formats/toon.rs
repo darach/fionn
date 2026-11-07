@@ -421,7 +421,7 @@ impl ToonParser {
         }
 
         // Special characters
-        let special = [b':', b'"', b'\\', b'[', b']', b'{', b'}'];
+        let special = *b":\"\\[]{}";
         if value.bytes().any(|b| special.contains(&b)) {
             return true;
         }

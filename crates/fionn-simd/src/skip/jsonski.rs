@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn test_json_ski_skip_new() {
         let skip = JsonSkiSkip::new();
-        assert!(std::mem::size_of_val(&skip) == 0);
+        assert_eq!(std::mem::size_of_val(&skip), 0);
     }
 
     #[test]

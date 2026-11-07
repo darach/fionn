@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "fionn-ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fenced compare-and-append ledger mechanism for Fionn"
+keywords = ["ledger", "append-only", "fencing", "event-sourcing"]
+categories = ["data-structures", "filesystem"]
+
+[dependencies]
+fionn-cas = { path = "../fionn-cas", version = "0.3.0-rc3", features = ["sha256"] }
+fs2 = "0.4"
+
+[lints]
+workspace = true
