@@ -263,3 +263,17 @@ still takes a caller's). Commits `a628785` and the one adding this entry. Tests:
 `open_verifies_only_records_appended_since_the_stamp`, `stamp_beyond_head_is_ignored`,
 `replay_from_streams_in_windows`, `oversized_length_field_is_corrupt_not_an_allocation`,
 `adapters_share_one_runtime`.
+
+### FIONN-LEDGER-03 — every append paid three full fsyncs (proofs-machine) — FIXED 2026-12-06
+
+An append synced the staged record, the `records/` directory and the `staging/` directory.
+On macOS each is `F_FULLFSYNC`: ~12 ms an append, most of `proofs check`'s per-run floor.
+Fixed: the `staging/` sync is gone for everyone (staging is never read as state, so residue
+after a crash is harmless): ~8 ms. New `Durability::Batched { every }` via
+`DirectoryLedger::open_with(root, durability)` keeps each record's own fsync but syncs
+`records/` only every `every` appends, on `DirectoryLedger::sync()`, before any fence claim,
+and on drop: ~4 ms an append, plus one ~3.5 ms sync at the end. `Durability::Full` (what
+`open` uses) is unchanged. Under `Batched` a crash (not a process exit) can lose appends
+since the last sync; see the `Durability` docs. Tests:
+`batched_durability_syncs_every_n_on_sync_and_before_claims`,
+`appends_leave_no_staging_residue`.

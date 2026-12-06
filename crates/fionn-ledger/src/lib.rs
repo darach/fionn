@@ -16,6 +16,7 @@ use fs2::FileExt;
 use std::fmt::{Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -204,6 +205,49 @@ pub struct DirectoryLedger {
     fence: Mutex<Option<u64>>,
     /// Outcome of the full content verification, which runs in the background.
     verification: Arc<Mutex<Verification>>,
+    /// How appends are made durable.
+    durability: Durability,
+    /// Records appended since the records directory was last synced.
+    unsynced: AtomicU64,
+}
+
+/// How a [`DirectoryLedger`] makes an append durable.
+///
+/// An append publishes a record by writing and `fsync`ing a staged file, then
+/// hard-linking it into `records/`. The link is durable only once `records/` itself is
+/// synced, and that directory `fsync` is most of an append's cost (on macOS, where it is
+/// `F_FULLFSYNC`, several milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// Every append is durable when it returns: the record and the directory entry
+    /// naming it are both synced. The default.
+    #[default]
+    Full,
+    /// Group commit. Each record's contents are still synced before it is linked, but
+    /// the `records/` directory is synced only every `every` appends, on
+    /// [`DirectoryLedger::sync`], before any fence claim, and when the ledger is
+    /// dropped.
+    ///
+    /// An append that returned may be lost by a crash (power loss or kernel panic, not
+    /// a process exit) until the next sync; its cursor is then free again and a later
+    /// append reuses it. A record that survives is always complete and verified.
+    /// Filesystems that journal metadata (ext4, XFS, APFS, btrfs) persist entries
+    /// of one directory in order, so a crash loses a suffix; on one that does not, a
+    /// crash could leave a gap that `open` reports as [`Error::Corrupt`].
+    Batched {
+        /// Sync the records directory after this many unsynced appends.
+        every: NonZeroU32,
+    },
+}
+
+impl Drop for DirectoryLedger {
+    /// Make pending [`Durability::Batched`] appends durable. Errors cannot be reported
+    /// from `drop`; call [`DirectoryLedger::sync`] first to see them.
+    fn drop(&mut self) {
+        if *self.unsynced.get_mut() > 0 {
+            sync_directory(&self.records_path()).ok();
+        }
+    }
 }
 
 /// Whether every committed record has been read back and checked.
@@ -249,6 +293,15 @@ impl DirectoryLedger {
     /// Returns an error when directories or the lock cannot be opened, or when
     /// committed fence or record state is corrupt.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with(root, Durability::Full)
+    }
+
+    /// Open or initialize a directory ledger with the given [`Durability`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_with(root: impl AsRef<Path>, durability: Durability) -> Result<Self, Error> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("records")).map_err(Error::Io)?;
         fs::create_dir_all(root.join("fences")).map_err(Error::Io)?;
@@ -256,6 +309,8 @@ impl DirectoryLedger {
         let verification = Arc::new(Mutex::new(Verification::Pending));
         let ledger = Self {
             root,
+            durability,
+            unsynced: AtomicU64::new(0),
             operation: Mutex::new(()),
             head: Mutex::new(None),
             fence: Mutex::new(None),
@@ -437,12 +492,24 @@ impl DirectoryLedger {
         destination: &Path,
         encoded: &[u8],
     ) -> Result<(), Error> {
-        self.publish("record", destination, encoded, || {
+        let sync_now = match self.durability {
+            Durability::Full => true,
+            Durability::Batched { every } => {
+                self.unsynced.load(Ordering::Acquire) + 1 >= u64::from(every.get())
+            }
+        };
+        self.publish("record", destination, encoded, sync_now, || {
             match self.head_locked() {
                 Ok(actual) => Error::CursorConflict { expected, actual },
                 Err(error) => error,
             }
-        })
+        })?;
+        if sync_now {
+            self.unsynced.store(0, Ordering::Release);
+        } else {
+            self.unsynced.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
     /// Stage `bytes` and hard-link them into place at `destination`.
@@ -456,6 +523,7 @@ impl DirectoryLedger {
         kind: &str,
         destination: &Path,
         bytes: &[u8],
+        sync_destination: bool,
         conflict: impl FnOnce() -> Error,
     ) -> Result<(), Error> {
         let staging = self.root.join("staging");
@@ -476,7 +544,6 @@ impl DirectoryLedger {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 fs::remove_file(&stage_path).map_err(Error::Io)?;
-                sync_directory(&staging)?;
                 return Err(conflict());
             }
             Err(error) => {
@@ -484,12 +551,43 @@ impl DirectoryLedger {
                 return Err(Error::Io(error));
             }
         }
-        sync_directory(destination.parent().ok_or_else(|| Error::Corrupt {
-            path: destination.to_path_buf(),
-            reason: "published path has no parent".into(),
-        })?)?;
-        fs::remove_file(stage_path).map_err(Error::Io)?;
-        sync_directory(&staging)
+        if sync_destination {
+            sync_directory(destination.parent().ok_or_else(|| Error::Corrupt {
+                path: destination.to_path_buf(),
+                reason: "published path has no parent".into(),
+            })?)?;
+        }
+        // The staging directory is not synced after the removal: staging is never read
+        // as ledger state, so a staged copy that reappears after a crash is harmless
+        // residue. Syncing it cost a full directory fsync on every append.
+        fs::remove_file(stage_path).map_err(Error::Io)
+    }
+
+    /// Make every record appended so far durable: sync the records directory if any
+    /// append has not been synced yet. A no-op under [`Durability::Full`], where every
+    /// append is already durable when it returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the records directory cannot be synced; the appends stay
+    /// pending and a later `sync` (or drop) tries again.
+    pub fn sync(&self) -> Result<(), Error> {
+        self.with_lock(|| self.sync_records_locked())
+    }
+
+    fn sync_records_locked(&self) -> Result<(), Error> {
+        if self.unsynced.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        sync_directory(&self.records_path())?;
+        self.unsynced.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    /// How this ledger makes appends durable.
+    #[must_use]
+    pub const fn durability(&self) -> Durability {
+        self.durability
     }
 }
 
@@ -510,10 +608,15 @@ impl LedgerStore for DirectoryLedger {
             }
             let claimed = Fence(expected.0.checked_add(1).ok_or(Error::FenceOverflow)?);
             let destination = self.fences_path().join(fence_name(claimed));
+            // A new writer generation never stands on records that could still vanish:
+            // pending appends are made durable before the claim, and the claim itself
+            // is always synced, whatever the durability mode.
+            self.sync_records_locked()?;
             self.publish(
                 "fence",
                 &destination,
                 &claimed.0.to_le_bytes(),
+                true,
                 || match self.current_fence_locked() {
                     Ok(actual) => Error::FenceConflict { expected, actual },
                     Err(error) => error,
@@ -1227,6 +1330,67 @@ mod tests {
         );
         assert_eq!(fs::read_dir(path.join("staging")).unwrap().count(), 0);
         fs::remove_dir_all(path).unwrap();
+    }
+
+    fn batched(every: u32) -> Durability {
+        Durability::Batched {
+            every: NonZeroU32::new(every).unwrap(),
+        }
+    }
+
+    /// Group commit: the records directory is synced every `every` appends, by `sync`,
+    /// and before a fence claim; under `Full` nothing is ever left pending.
+    #[test]
+    fn batched_durability_syncs_every_n_on_sync_and_before_claims() {
+        let path = test_path("batched");
+        let ledger = DirectoryLedger::open_with(&path, batched(3)).unwrap();
+        assert_eq!(ledger.durability(), batched(3));
+        let fence = ledger.claim_fence(Fence(0)).unwrap();
+        let pending = |l: &DirectoryLedger| l.unsynced.load(Ordering::Acquire);
+        ledger.compare_and_append(Cursor(0), fence, b"1").unwrap();
+        ledger.compare_and_append(Cursor(1), fence, b"2").unwrap();
+        assert_eq!(pending(&ledger), 2);
+        ledger.compare_and_append(Cursor(2), fence, b"3").unwrap();
+        assert_eq!(pending(&ledger), 0, "the third append syncs the batch");
+        ledger.compare_and_append(Cursor(3), fence, b"4").unwrap();
+        assert_eq!(pending(&ledger), 1);
+        ledger.sync().unwrap();
+        assert_eq!(pending(&ledger), 0);
+        ledger.compare_and_append(Cursor(4), fence, b"5").unwrap();
+        let fence = ledger.claim_fence(fence).unwrap();
+        assert_eq!(pending(&ledger), 0, "a fence claim syncs pending appends");
+        ledger.compare_and_append(Cursor(5), fence, b"6").unwrap();
+        drop(ledger);
+
+        // Every append is there and verified after reopening, in either mode.
+        let reopened = DirectoryLedger::open(&path).unwrap();
+        let payloads: Vec<_> = reopened
+            .replay()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.payload)
+            .collect();
+        assert_eq!(payloads, [b"1", b"2", b"3", b"4", b"5", b"6"]);
+        reopened.compare_and_append(Cursor(6), fence, b"7").unwrap();
+        assert_eq!(pending(&reopened), 0, "Full leaves nothing pending");
+        settled(&reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// No append leaves a staged copy behind, whatever the durability mode.
+    #[test]
+    fn appends_leave_no_staging_residue() {
+        for durability in [Durability::Full, batched(4)] {
+            let path = test_path("no-residue");
+            let ledger = DirectoryLedger::open_with(&path, durability).unwrap();
+            let fence = ledger.claim_fence(Fence(0)).unwrap();
+            for i in 0..5 {
+                ledger.compare_and_append(Cursor(i), fence, b"x").unwrap();
+            }
+            assert_eq!(fs::read_dir(path.join("staging")).unwrap().count(), 0);
+            drop(ledger);
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
