@@ -278,7 +278,7 @@ since the last sync; see the `Durability` docs. Tests:
 `batched_durability_syncs_every_n_on_sync_and_before_claims`,
 `appends_leave_no_staging_residue`.
 
-### FIONN-LEDGER-05 — no read-only way to follow another device's ledger (solo-keep multi-writer merge) — IN PROGRESS 2026-12-06
+### FIONN-LEDGER-05 — no read-only way to follow another device's ledger (solo-keep multi-writer merge) — FIXED 2026-12-06 (not yet in `../fionn`)
 
 Asked by: solo-linkup (for the owner, 2026-12-06: "tell fionn to tell solo-keep to make this
 change. and await its conclusion").
@@ -299,9 +299,19 @@ order; `Frontier`/`TipSet` for per-item tips) and fix the gap: `DirectoryLedger:
 creates directories and takes a write `flock`, so it cannot read a ledger on a read-only
 mount and contends with that ledger's writer.
 
-fionn's gap is fixed: `fionn_ledger::LedgerReader` (32f7666) follows a ledger without writing
-or locking. Open: solo-keep's change (its KEEP-1, in `solo-keep@ASK-4e61bc11`), and this branch
-reaching `../fionn`, which solo-keep builds against.
+
+Fixed: `fionn_ledger::LedgerReader` (32f7666) follows a ledger without writing or locking.
+Tests: `follows_a_writer_without_writing`, `reads_a_read_only_directory`, `detects_a_rewrite`,
+`missing_ledger_is_an_error`. While a writer swaps its directory, `record` and `read_after` see
+"no record"; only `head`/`open` report the missing directory.
+
+solo-keep's part (its KEEP-1) is built and tested in `solo-keep@ASK-4e61bc11`: `Host::open`
+merges every ledger under `home/log`, `Host::refresh` takes in later writes. It orders
+concurrent effects by (hlc, `EffectId`) itself, not with `topological_sort`, whose tie-break
+uses std's `DefaultHasher` and so may differ between builds.
+
+To land, in order: this branch into `../fionn`'s checkout; solo-keep's `fionn-ledger` path back
+to `../fionn/crates/fionn-ledger` and its change into `../solo-keep`; then linkup.
 
 ### FIONN-LEDGER-04 — every cold open re-read every fence marker (proofs-machine) — FIXED 2026-12-06
 
