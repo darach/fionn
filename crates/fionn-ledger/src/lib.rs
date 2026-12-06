@@ -327,7 +327,7 @@ impl DirectoryLedger {
         // published, so the `verified` stamp beside them remembers how far the sweep has
         // got, and an open only checks what was appended since. If there is nothing new,
         // no thread is started at all.
-        let stamped = read_stamp(&ledger.root)
+        let stamped = read_stamp(&ledger.root, VERIFIED_STAMP)
             .filter(|&n| n <= head.0)
             .unwrap_or(0);
         if stamped == head.0 {
@@ -445,7 +445,15 @@ impl DirectoryLedger {
             return Ok(Fence(cached));
         }
         let sequence = numbered_entries(&path, FENCE_SUFFIX)?;
-        for token in &sequence {
+        let current = sequence.last().copied().unwrap_or(0);
+        // Markers are immutable once published, so each is content-checked once: the
+        // `fences.verified` stamp says how many have passed, and only newer ones are
+        // read. Without it every cold open read every marker, and a ledger gains one per
+        // writer session. A stamp beyond the sequence is not trusted.
+        let stamped = read_stamp(&self.root, FENCES_VERIFIED_STAMP)
+            .filter(|&n| n <= current)
+            .unwrap_or(0);
+        for token in sequence.iter().filter(|&&token| token > stamped) {
             let marker = fs::read(path.join(fence_name(Fence(*token)))).map_err(Error::Io)?;
             if marker != token.to_le_bytes() {
                 return Err(Error::Corrupt {
@@ -454,7 +462,10 @@ impl DirectoryLedger {
                 });
             }
         }
-        let current = sequence.last().copied().unwrap_or(0);
+        if current > stamped {
+            // Best effort: a stamp that fails to write only means a later check repeats.
+            write_stamp(&self.root, FENCES_VERIFIED_STAMP, current).ok();
+        }
         *self.fence.lock().expect("fence cache poisoned") = Some(current);
         Ok(Fence(current))
     }
@@ -799,7 +810,7 @@ fn sweep(root: &Path, first: u64, last: u64) -> Verification {
         Ok(()) => {
             // Best effort: a stamp that fails to write only means the next open checks
             // these records again.
-            write_stamp(root, last).ok();
+            write_stamp(root, VERIFIED_STAMP, last).ok();
             Verification::Verified {
                 records: usize::try_from(last).unwrap_or(usize::MAX),
             }
@@ -813,21 +824,24 @@ fn sweep(root: &Path, first: u64, last: u64) -> Verification {
 /// Name of the file recording how many records (`1..=n`) have been content-verified.
 const VERIFIED_STAMP: &str = "verified";
 
+/// Name of the file recording how many fence markers (`1..=n`) have been checked.
+const FENCES_VERIFIED_STAMP: &str = "fences.verified";
+
 /// The verified count, or `None` if there is no readable stamp.
-fn read_stamp(root: &Path) -> Option<u64> {
-    let bytes = fs::read(root.join(VERIFIED_STAMP)).ok()?;
+fn read_stamp(root: &Path, name: &str) -> Option<u64> {
+    let bytes = fs::read(root.join(name)).ok()?;
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// Replace the stamp atomically (stage, then rename). Concurrent sweeps may race; the
 /// worst outcome is a lower count than the truth, which only costs a re-check.
-fn write_stamp(root: &Path, verified: u64) -> Result<(), Error> {
+fn write_stamp(root: &Path, name: &str, verified: u64) -> Result<(), Error> {
     let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     let stage = root
         .join("staging")
-        .join(format!("{VERIFIED_STAMP}-{}-{nonce}", std::process::id()));
+        .join(format!("{name}-{}-{nonce}", std::process::id()));
     fs::write(&stage, verified.to_le_bytes()).map_err(Error::Io)?;
-    fs::rename(&stage, root.join(VERIFIED_STAMP)).map_err(|error| {
+    fs::rename(&stage, root.join(name)).map_err(|error| {
         fs::remove_file(&stage).ok();
         Error::Io(error)
     })
@@ -1041,7 +1055,7 @@ mod tests {
         drop(ledger);
         let first = DirectoryLedger::open(&path).unwrap();
         assert_eq!(settled(&first), Verification::Verified { records: 2 });
-        assert_eq!(read_stamp(&path), Some(2));
+        assert_eq!(read_stamp(&path, VERIFIED_STAMP), Some(2));
 
         // Damage record 1 behind the stamp: an open that re-read it would fail.
         let one = path.join("records").join(record_name(Cursor(1)));
@@ -1055,7 +1069,7 @@ mod tests {
 
         let second = DirectoryLedger::open(&path).unwrap();
         assert_eq!(settled(&second), Verification::Verified { records: 3 });
-        assert_eq!(read_stamp(&path), Some(3));
+        assert_eq!(read_stamp(&path, VERIFIED_STAMP), Some(3));
 
         // A record appended since the stamp that is bad IS caught by the next open.
         second
@@ -1068,17 +1082,54 @@ mod tests {
         drop(second);
         let third = DirectoryLedger::open(&path).unwrap();
         assert!(matches!(settled(&third), Verification::Failed { .. }));
-        assert_eq!(read_stamp(&path), Some(3));
+        assert_eq!(read_stamp(&path, VERIFIED_STAMP), Some(3));
         fs::remove_dir_all(&path).ok();
     }
 
     /// A stamp claiming more records than exist is ignored, not trusted.
+    /// A cold open reads only fence markers newer than the `fences.verified` stamp:
+    /// damage to a stamped marker is not re-read (so it was skipped), while a bad marker
+    /// claimed since is still caught.
+    #[test]
+    fn open_checks_only_fence_markers_since_the_stamp() {
+        let (path, ledger, first) = open_test("fence-stamp");
+        let second = ledger.claim_fence(first).unwrap();
+        drop(ledger);
+        let reopened = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(read_stamp(&path, FENCES_VERIFIED_STAMP), Some(2));
+
+        let marker = |fence: Fence| path.join("fences").join(fence_name(fence));
+        fs::write(marker(first), 7_u64.to_le_bytes()).unwrap();
+        let third = reopened.claim_fence(second).unwrap();
+        drop(reopened);
+        let again = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(again.current_fence().unwrap(), third);
+        assert_eq!(read_stamp(&path, FENCES_VERIFIED_STAMP), Some(3));
+
+        let fourth = again.claim_fence(third).unwrap();
+        drop(again);
+        fs::write(marker(fourth), 7_u64.to_le_bytes()).unwrap();
+        assert!(matches!(
+            DirectoryLedger::open(&path),
+            Err(Error::Corrupt { .. })
+        ));
+
+        // A stamp beyond the sequence is ignored: every marker is checked again.
+        fs::write(marker(fourth), 4_u64.to_le_bytes()).unwrap();
+        write_stamp(&path, FENCES_VERIFIED_STAMP, 99).unwrap();
+        assert!(matches!(
+            DirectoryLedger::open(&path),
+            Err(Error::Corrupt { .. })
+        ));
+        fs::remove_dir_all(&path).ok();
+    }
+
     #[test]
     fn stamp_beyond_head_is_ignored() {
         let (path, ledger, fence) = open_test("stamp-beyond");
         ledger.compare_and_append(Cursor(0), fence, b"one").unwrap();
         drop(ledger);
-        write_stamp(&path, 99).unwrap();
+        write_stamp(&path, VERIFIED_STAMP, 99).unwrap();
         let one = path.join("records").join(record_name(Cursor(1)));
         let mut bytes = fs::read(&one).unwrap();
         *bytes.last_mut().unwrap() ^= 1;

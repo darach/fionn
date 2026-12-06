@@ -277,3 +277,14 @@ and on drop: ~4 ms an append, plus one ~3.5 ms sync at the end. `Durability::Ful
 since the last sync; see the `Durability` docs. Tests:
 `batched_durability_syncs_every_n_on_sync_and_before_claims`,
 `appends_leave_no_staging_residue`.
+
+### FIONN-LEDGER-04 — every cold open re-read every fence marker (proofs-machine) — FIXED 2026-12-06
+
+`current_fence_locked`, on a cold cache (every `open`), read every file in `fences/` to check
+its content against its name; a ledger gains a marker per writer session, so opens grew
+without bound. Fixed as FIONN-LEDGER-02 did for records: a `fences.verified` stamp records how
+many markers have passed, and only newer ones are read. Test:
+`open_checks_only_fence_markers_since_the_stamp`. proofs-machine's other observation (a
+one-shot writer claims a fence every run) needs no API change: `current_fence()`, `head()`,
+`compare_and_append(head, fence, …)` appends without claiming; the cursor CAS excludes
+interleaved writers, and a claim is only needed to fence out an older live writer.
