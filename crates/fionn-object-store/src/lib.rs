@@ -10,7 +10,7 @@ use object_store::{
     Error as ObjectError, GetOptions, ObjectStore, PutMode, PutOptions, PutResult, UpdateVersion,
 };
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
@@ -58,9 +58,33 @@ impl ProviderVersion {
     }
 }
 
+/// The process-wide runtime shared by adapters built with [`ObjectStoreAdapter::new`].
+///
+/// Built once and kept for the life of the process. If building fails, the next call
+/// tries again.
+fn shared_runtime() -> Result<Arc<Runtime>, StoreError> {
+    static SHARED: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
+    let mut slot = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = slot.as_ref() {
+        return Ok(Arc::clone(runtime));
+    }
+    let runtime = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("fionn-object-store")
+            .enable_all()
+            .build()
+            .map_err(|_| StoreError::new("could not create object-store runtime"))?,
+    );
+    // Held across the build on purpose: concurrent first callers must not each build one.
+    *slot = Some(Arc::clone(&runtime));
+    drop(slot);
+    Ok(runtime)
+}
+
 /// Synchronous Fionn adapter over an asynchronous provider object store.
 ///
-/// The owned runtime uses one worker thread. Callers that already manage a
+/// Adapters from [`Self::new`] share one process-wide runtime. Callers that already manage a
 /// runtime may provide it with [`Self::with_runtime`]. Synchronous ledger calls
 /// must execute outside an asynchronous runtime worker, for example in a
 /// serverless handler's blocking section.
@@ -86,15 +110,15 @@ impl ObjectStoreAdapter {
     ///
     /// # Errors
     ///
-    /// Returns an error when the private adapter runtime cannot be built.
+    /// Every adapter made this way shares one process-wide runtime (one worker thread),
+    /// built on first use and never dropped, so a caller that makes an adapter per
+    /// ledger does not get a thread and an event-loop descriptor per ledger (KOALA-062).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shared runtime cannot be built.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path) -> Result<Self, StoreError> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("fionn-object-store")
-            .enable_all()
-            .build()
-            .map_err(|_| StoreError::new("could not create object-store runtime"))?;
-        Ok(Self::with_runtime(store, prefix, Arc::new(runtime)))
+        Ok(Self::with_runtime(store, prefix, shared_runtime()?))
     }
 
     /// Adapt a configured provider store using a caller-owned runtime.
@@ -277,6 +301,21 @@ mod tests {
         let adapter = ObjectStoreAdapter::new(Arc::new(InMemory::new()), Path::ROOT).unwrap();
         let report = verify_conditional_store(&adapter, "apache-memory/conformance").unwrap();
         assert_eq!(report.checks(), 10);
+    }
+
+    /// KOALA-062 (3): adapters share one runtime rather than building one each.
+    #[test]
+    fn adapters_share_one_runtime() {
+        let adapters: Vec<_> = (0..64)
+            .map(|_| ObjectStoreAdapter::new(Arc::new(InMemory::new()), Path::ROOT).unwrap())
+            .collect();
+        for adapter in &adapters {
+            assert!(Arc::ptr_eq(&adapter.runtime, &adapters[0].runtime));
+        }
+        // And a shared runtime still serves every adapter.
+        for (i, adapter) in adapters.iter().enumerate().take(4) {
+            verify_conditional_store(adapter, &format!("shared/{i}")).unwrap();
+        }
     }
 
     #[cfg(feature = "fs")]

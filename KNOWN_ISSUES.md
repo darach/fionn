@@ -247,3 +247,19 @@ Regression tests: `threads_sharing_one_ledger_are_mutually_excluded`,
 `shared_ledger_losers_see_cursor_conflict`, `publish_collision_maps_to_cursor_conflict`
 (`fionn-ledger/src/lib.rs`), `open_ledgers_hold_no_descriptors`
 (`fionn-ledger/tests/descriptors.rs`).
+
+### FIONN-LEDGER-02 — ledger and object-store costs that grew with use (koala KOALA-062) — FIXED 2026-12-06
+
+(1) `DirectoryLedger::open` read and hashed every record on every open. Now a `verified`
+stamp beside the records remembers how far the content sweep got; an open checks only
+records appended since, and starts no thread when there are none. Every read still
+re-checks its record's content root; `DirectoryLedger::verify_all()` re-checks every body on
+demand. (2) `read_record` read each file whole and `replay` returns the whole ledger. Records
+are now read header-first into an exactly-sized buffer (a corrupt length cannot drive an
+allocation), and `LedgerStore::replay_from(after, visit)` streams records `REPLAY_WINDOW`
+(256) at a time (`ObjectLedger` walks its chain once). (3) `ObjectStoreAdapter::new` built a
+tokio runtime per adapter; adapters now share one process-wide runtime (`with_runtime`
+still takes a caller's). Commits `a628785` and the one adding this entry. Tests:
+`open_verifies_only_records_appended_since_the_stamp`, `stamp_beyond_head_is_ignored`,
+`replay_from_streams_in_windows`, `oversized_length_field_is_corrupt_not_an_allocation`,
+`adapters_share_one_runtime`.

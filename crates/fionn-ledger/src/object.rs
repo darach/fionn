@@ -380,6 +380,24 @@ impl<S: ConditionalObjectStore> LedgerStore for ObjectLedger<S> {
         records.reverse();
         Ok(records)
     }
+
+    /// The chain links backwards from the head, so a window cannot be read without
+    /// walking everything after it; the default windowed visit would re-walk the chain
+    /// once per window. Walk it once instead.
+    fn replay_from(
+        &self,
+        after: Cursor,
+        visit: &mut dyn FnMut(Record) -> Result<(), Error>,
+    ) -> Result<Cursor, Error> {
+        let mut last = after;
+        for record in self.replay()? {
+            if record.cursor > after {
+                last = record.cursor;
+                visit(record)?;
+            }
+        }
+        Ok(last)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
