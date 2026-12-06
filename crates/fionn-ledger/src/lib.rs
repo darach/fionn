@@ -125,7 +125,41 @@ pub trait LedgerStore: Send + Sync {
             .take(limit)
             .collect())
     }
+
+    /// Visit every verified record after `after`, in cursor order, a window at a time.
+    ///
+    /// `replay` returns the whole ledger as one `Vec`; this holds at most
+    /// [`REPLAY_WINDOW`] records at once, so a long ledger is replayed in bounded memory.
+    /// Each window is read by [`LedgerStore::read_after`] (under the store's lock where
+    /// it has one), so records appended while the visit runs are included up to the
+    /// head seen by the last window. Returns the cursor of the last record visited, or
+    /// `after` if there were none.
+    ///
+    /// # Errors
+    ///
+    /// As [`LedgerStore::read_after`], or the first error `visit` returns.
+    fn replay_from(
+        &self,
+        after: Cursor,
+        visit: &mut dyn FnMut(Record) -> Result<(), Error>,
+    ) -> Result<Cursor, Error> {
+        let mut last = after;
+        loop {
+            let window = self.read_after(last, REPLAY_WINDOW)?;
+            let full = window.len() == REPLAY_WINDOW;
+            for record in window {
+                last = record.cursor;
+                visit(record)?;
+            }
+            if !full {
+                return Ok(last);
+            }
+        }
+    }
 }
+
+/// Records held at once by [`LedgerStore::replay_from`].
+pub const REPLAY_WINDOW: usize = 256;
 
 /// Local filesystem implementation of [`LedgerStore`].
 ///
@@ -187,13 +221,17 @@ pub struct DirectoryLedger {
 /// every record anyone actually reads, in `read_record`. So a reader never trusts an
 /// unverified body. What moved to the background is only the sweep over records nobody
 /// asked for, and `verification()` reports how that sweep went.
+///
+/// The sweep runs once per record, not once per open (KOALA-062): a `verified` stamp in
+/// the ledger root records how many records have passed, and `open` checks only those
+/// appended since. Use [`DirectoryLedger::verify_all`] to re-check every body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verification {
     /// Still sweeping.
     Pending,
     /// Every record read back and checked.
     Verified {
-        /// How many records were verified.
+        /// Records `1..=records` have been verified, by this sweep or an earlier one.
         records: usize,
     },
     /// A record failed to read back or failed its content root.
@@ -226,29 +264,62 @@ impl DirectoryLedger {
         // Structural, synchronous, bounded by the file COUNT: both sequences are
         // contiguous from one and hold nothing unnumbered. `head_locked` and
         // `current_fence_locked` each run `numbered_entries`, which is that check.
-        ledger.with_lock(|| {
+        let head = ledger.with_lock(|| {
             ledger.current_fence_locked()?;
-            ledger.head_locked().map(|_| ())
+            ledger.head_locked()
         })?;
-        // Content, in the background. A failure here is reported through
-        // `verification()`, not by refusing to open — the caller may well be trying to
-        // read the ledger in order to find out what went wrong with it.
-        let records = ledger.records_path();
+        // Content, once per record for the life of the ledger. Records are immutable once
+        // published, so the `verified` stamp beside them remembers how far the sweep has
+        // got, and an open only checks what was appended since. If there is nothing new,
+        // no thread is started at all.
+        let stamped = read_stamp(&ledger.root)
+            .filter(|&n| n <= head.0)
+            .unwrap_or(0);
+        if stamped == head.0 {
+            *ledger
+                .verification
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Verification::Verified {
+                records: usize::try_from(head.0).unwrap_or(usize::MAX),
+            };
+            return Ok(ledger);
+        }
+        // The rest in the background. A failure is reported through `verification()`,
+        // not by refusing to open — the caller may well be trying to read the ledger in
+        // order to find out what went wrong with it.
+        let root = ledger.root.clone();
         std::thread::Builder::new()
             .name("ledger-verify".into())
             .spawn(move || {
-                let outcome = match verify_records(&records) {
-                    Ok(n) => Verification::Verified { records: n },
-                    Err(error) => Verification::Failed {
-                        reason: format!("{error:?}"),
-                    },
-                };
+                let outcome = sweep(&root, stamped + 1, head.0);
                 if let Ok(mut slot) = verification.lock() {
                     *slot = outcome;
                 }
             })
             .ok();
         Ok(ledger)
+    }
+
+    /// Read back and check every record now, ignoring the `verified` stamp.
+    ///
+    /// `open` content-checks each record once and then trusts its stamp, so a record
+    /// altered on disk after it was verified is caught when it is read (every read
+    /// re-checks its content root), not by the next `open`. An audit that wants every
+    /// body checked now calls this. The outcome is also what `verification()` reports
+    /// afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the head cannot be read; a record that fails its check is
+    /// reported as [`Verification::Failed`], not as an error.
+    pub fn verify_all(&self) -> Result<Verification, Error> {
+        let head = self.head()?;
+        let outcome = sweep(&self.root, 1, head.0);
+        *self
+            .verification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.clone();
+        Ok(outcome)
     }
 
     /// How the background content verification went.
@@ -612,19 +683,51 @@ impl std::error::Error for Error {}
 /// changes once published — content-addressing is the guarantee that makes this safe. A
 /// verification that blocked every writer for the length of the sweep would have been the
 /// same stall it was moved off the hot path to avoid.
-fn verify_records(path: &Path) -> Result<usize, Error> {
-    let sequence = numbered_entries(path, RECORD_SUFFIX)?;
-    let mut verified = 0;
-    for cursor in sequence {
-        match read_record(&path.join(record_name(Cursor(cursor))), Cursor(cursor)) {
-            Ok(_) => verified += 1,
-            // A record appended after the listing is not a failure; it simply was not
-            // part of the set being swept.
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(other) => return Err(other),
-        }
+fn verify_records(path: &Path, first: u64, last: u64) -> Result<(), Error> {
+    for cursor in first..=last {
+        read_record(&path.join(record_name(Cursor(cursor))), Cursor(cursor))?;
     }
-    Ok(verified)
+    Ok(())
+}
+
+/// Content-check records `first..=last` and, if they pass, advance the stamp to `last`.
+fn sweep(root: &Path, first: u64, last: u64) -> Verification {
+    match verify_records(&root.join("records"), first, last) {
+        Ok(()) => {
+            // Best effort: a stamp that fails to write only means the next open checks
+            // these records again.
+            write_stamp(root, last).ok();
+            Verification::Verified {
+                records: usize::try_from(last).unwrap_or(usize::MAX),
+            }
+        }
+        Err(error) => Verification::Failed {
+            reason: format!("{error:?}"),
+        },
+    }
+}
+
+/// Name of the file recording how many records (`1..=n`) have been content-verified.
+const VERIFIED_STAMP: &str = "verified";
+
+/// The verified count, or `None` if there is no readable stamp.
+fn read_stamp(root: &Path) -> Option<u64> {
+    let bytes = fs::read(root.join(VERIFIED_STAMP)).ok()?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Replace the stamp atomically (stage, then rename). Concurrent sweeps may race; the
+/// worst outcome is a lower count than the truth, which only costs a re-check.
+fn write_stamp(root: &Path, verified: u64) -> Result<(), Error> {
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage = root
+        .join("staging")
+        .join(format!("{VERIFIED_STAMP}-{}-{nonce}", std::process::id()));
+    fs::write(&stage, verified.to_le_bytes()).map_err(Error::Io)?;
+    fs::rename(&stage, root.join(VERIFIED_STAMP)).map_err(|error| {
+        fs::remove_file(&stage).ok();
+        Error::Io(error)
+    })
 }
 
 fn numbered_entries(path: &Path, suffix: &str) -> Result<Vec<u64>, Error> {
@@ -684,30 +787,40 @@ fn encode_record(
     Ok((encoded, root))
 }
 
+/// Read and verify one record.
+///
+/// The fixed header is read first and its length checked against the file's size, then
+/// the payload is read straight into a buffer of exactly that size: one allocation, no
+/// copy of the body, and a corrupt length field cannot make the reader allocate more
+/// than the file holds.
 fn read_record(path: &Path, expected: Cursor) -> Result<Record, Error> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(Error::Io)?
-        .read_to_end(&mut bytes)
-        .map_err(Error::Io)?;
-    if bytes.len() < HEADER_LEN || &bytes[..MAGIC.len()] != MAGIC {
+    let mut file = File::open(path).map_err(Error::Io)?;
+    let size = file.metadata().map_err(Error::Io)?.len();
+    let mut header = [0_u8; HEADER_LEN];
+    if size < HEADER_LEN as u64 {
         return corrupt(path, "invalid or truncated record header");
     }
-    let cursor = Cursor(read_u64(&bytes, 8));
-    let fence = Fence(read_u64(&bytes, 16));
-    let payload_length = usize::try_from(read_u64(&bytes, 24)).map_err(|_| Error::Corrupt {
-        path: path.to_path_buf(),
-        reason: "payload length is not representable".into(),
-    })?;
+    file.read_exact(&mut header).map_err(Error::Io)?;
+    if &header[..MAGIC.len()] != MAGIC {
+        return corrupt(path, "invalid or truncated record header");
+    }
+    let cursor = Cursor(read_u64(&header, 8));
+    let fence = Fence(read_u64(&header, 16));
+    let payload_length = read_u64(&header, 24);
     if cursor != expected {
         return corrupt(path, "record cursor does not match its name");
     }
-    if bytes.len() != HEADER_LEN + payload_length {
+    if size.checked_sub(HEADER_LEN as u64) != Some(payload_length) {
         return corrupt(path, "record payload length does not match header");
     }
+    let payload_length = usize::try_from(payload_length).map_err(|_| Error::Corrupt {
+        path: path.to_path_buf(),
+        reason: "payload length is not representable".into(),
+    })?;
     let mut stored_root = [0_u8; 32];
-    stored_root.copy_from_slice(&bytes[32..HEADER_LEN]);
-    let payload = bytes[HEADER_LEN..].to_vec();
+    stored_root.copy_from_slice(&header[32..HEADER_LEN]);
+    let mut payload = vec![0_u8; payload_length];
+    file.read_exact(&mut payload).map_err(Error::Io)?;
     let actual_root = content_root(&Sha256Scheme, [&payload]).ok_or_else(|| Error::Corrupt {
         path: path.to_path_buf(),
         reason: "one-leaf content root was absent".into(),
@@ -799,14 +912,121 @@ mod tests {
         bytes[last] ^= 0xff;
         fs::write(&record, &bytes).unwrap();
 
+        // Both records were stamped as verified, so the reopen does not re-read them...
         let bad = DirectoryLedger::open(&path).unwrap();
-        match settled(&bad) {
+        assert_eq!(bad.verification(), Verification::Verified { records: 2 });
+        // ...but a READ of that record refuses on the spot, stamp or not...
+        assert!(bad.read_after(Cursor(1), 1).is_err());
+        // ...and an explicit audit re-checks every body and reports it.
+        match bad.verify_all().unwrap() {
             Verification::Failed { .. } => {}
             other => panic!("tampering went unreported: {other:?}"),
         }
-        // And a READ of that record refuses on the spot, background sweep or not.
-        assert!(bad.read_after(Cursor(1), 1).is_err());
+        assert!(matches!(bad.verification(), Verification::Failed { .. }));
 
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// KOALA-062 (1): a record is content-verified once, not on every open. Damage to a
+    /// stamped record's body is not re-read by a later open (proving it is skipped), while
+    /// a record appended since the stamp is still checked.
+    #[test]
+    fn open_verifies_only_records_appended_since_the_stamp() {
+        let (path, ledger, fence) = open_test("stamp");
+        ledger.compare_and_append(Cursor(0), fence, b"one").unwrap();
+        ledger.compare_and_append(Cursor(1), fence, b"two").unwrap();
+        drop(ledger);
+        let first = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(settled(&first), Verification::Verified { records: 2 });
+        assert_eq!(read_stamp(&path), Some(2));
+
+        // Damage record 1 behind the stamp: an open that re-read it would fail.
+        let one = path.join("records").join(record_name(Cursor(1)));
+        let mut bytes = fs::read(&one).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&one, &bytes).unwrap();
+        first
+            .compare_and_append(Cursor(2), fence, b"three")
+            .unwrap();
+        drop(first);
+
+        let second = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(settled(&second), Verification::Verified { records: 3 });
+        assert_eq!(read_stamp(&path), Some(3));
+
+        // A record appended since the stamp that is bad IS caught by the next open.
+        second
+            .compare_and_append(Cursor(3), fence, b"four")
+            .unwrap();
+        let four = path.join("records").join(record_name(Cursor(4)));
+        let mut bytes = fs::read(&four).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&four, &bytes).unwrap();
+        drop(second);
+        let third = DirectoryLedger::open(&path).unwrap();
+        assert!(matches!(settled(&third), Verification::Failed { .. }));
+        assert_eq!(read_stamp(&path), Some(3));
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// A stamp claiming more records than exist is ignored, not trusted.
+    #[test]
+    fn stamp_beyond_head_is_ignored() {
+        let (path, ledger, fence) = open_test("stamp-beyond");
+        ledger.compare_and_append(Cursor(0), fence, b"one").unwrap();
+        drop(ledger);
+        write_stamp(&path, 99).unwrap();
+        let one = path.join("records").join(record_name(Cursor(1)));
+        let mut bytes = fs::read(&one).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&one, &bytes).unwrap();
+        let reopened = DirectoryLedger::open(&path).unwrap();
+        assert!(matches!(settled(&reopened), Verification::Failed { .. }));
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// KOALA-062 (2): `replay_from` visits every record in order, a window at a time,
+    /// across more than one window, starting after the cursor given.
+    #[test]
+    fn replay_from_streams_in_windows() {
+        let (path, ledger, fence) = open_test("replay-from");
+        let total = REPLAY_WINDOW as u64 * 2 + 3;
+        for i in 0..total {
+            ledger
+                .compare_and_append(Cursor(i), fence, &i.to_le_bytes())
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        let last = ledger
+            .replay_from(Cursor(5), &mut |record| {
+                seen.push(record.cursor.0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(last, Cursor(total));
+        assert_eq!(seen, (6..=total).collect::<Vec<_>>());
+        // An empty tail visits nothing and returns the cursor it was given.
+        assert_eq!(
+            ledger.replay_from(Cursor(total), &mut |_| Ok(())).unwrap(),
+            Cursor(total)
+        );
+        fs::remove_dir_all(&path).ok();
+    }
+
+    /// A header whose length field disagrees with the file is rejected before the reader
+    /// allocates for it.
+    #[test]
+    fn oversized_length_field_is_corrupt_not_an_allocation() {
+        let (path, ledger, fence) = open_test("length");
+        ledger.compare_and_append(Cursor(0), fence, b"x").unwrap();
+        let one = path.join("records").join(record_name(Cursor(1)));
+        let mut bytes = fs::read(&one).unwrap();
+        bytes[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&one, &bytes).unwrap();
+        assert!(matches!(
+            ledger.read_after(Cursor(0), 1),
+            Err(Error::Corrupt { .. })
+        ));
         fs::remove_dir_all(&path).ok();
     }
 
@@ -835,6 +1055,8 @@ mod tests {
         let records = recovered.replay().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payload, b"first");
+        // The reopen's background sweep writes its stamp; let it finish before removal.
+        settled(&recovered);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -892,10 +1114,9 @@ mod tests {
             .map(|handle| handle.join().unwrap())
             .collect();
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(
-            DirectoryLedger::open(&path).unwrap().head().unwrap(),
-            Cursor(1)
-        );
+        let reopened = DirectoryLedger::open(&path).unwrap();
+        assert_eq!(reopened.head().unwrap(), Cursor(1));
+        settled(&reopened);
         fs::remove_dir_all(path).unwrap();
     }
 
