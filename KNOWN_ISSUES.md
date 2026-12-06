@@ -278,7 +278,7 @@ since the last sync; see the `Durability` docs. Tests:
 `batched_durability_syncs_every_n_on_sync_and_before_claims`,
 `appends_leave_no_staging_residue`.
 
-### FIONN-LEDGER-04 — no read-only way to follow another device's ledger (solo-keep multi-writer merge) — IN PROGRESS 2026-12-06
+### FIONN-LEDGER-05 — no read-only way to follow another device's ledger (solo-keep multi-writer merge) — IN PROGRESS 2026-12-06
 
 Asked by: solo-linkup (for the owner, 2026-12-06: "tell fionn to tell solo-keep to make this
 change. and await its conclusion").
@@ -298,3 +298,7 @@ fionn's part: name the API (fionn-causal `CausalDag` + `topological_sort`, whose
 order; `Frontier`/`TipSet` for per-item tips) and fix the gap: `DirectoryLedger::open`
 creates directories and takes a write `flock`, so it cannot read a ledger on a read-only
 mount and contends with that ledger's writer.
+
+fionn's gap is fixed: `fionn_ledger::LedgerReader` (32f7666) follows a ledger without writing
+or locking. Open: solo-keep's change (its KEEP-1, in `solo-keep@ASK-4e61bc11`), and this branch
+reaching `../fionn`, which solo-keep builds against.
