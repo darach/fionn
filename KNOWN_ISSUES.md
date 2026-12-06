@@ -302,3 +302,14 @@ mount and contends with that ledger's writer.
 fionn's gap is fixed: `fionn_ledger::LedgerReader` (32f7666) follows a ledger without writing
 or locking. Open: solo-keep's change (its KEEP-1, in `solo-keep@ASK-4e61bc11`), and this branch
 reaching `../fionn`, which solo-keep builds against.
+
+### FIONN-LEDGER-04 — every cold open re-read every fence marker (proofs-machine) — FIXED 2026-12-06
+
+`current_fence_locked`, on a cold cache (every `open`), read every file in `fences/` to check
+its content against its name; a ledger gains a marker per writer session, so opens grew
+without bound. Fixed as FIONN-LEDGER-02 did for records: a `fences.verified` stamp records how
+many markers have passed, and only newer ones are read. Test:
+`open_checks_only_fence_markers_since_the_stamp`. proofs-machine's other observation (a
+one-shot writer claims a fence every run) needs no API change: `current_fence()`, `head()`,
+`compare_and_append(head, fence, …)` appends without claiming; the cursor CAS excludes
+interleaved writers, and a claim is only needed to fence out an older live writer.
