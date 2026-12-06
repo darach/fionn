@@ -277,3 +277,24 @@ and on drop: ~4 ms an append, plus one ~3.5 ms sync at the end. `Durability::Ful
 since the last sync; see the `Durability` docs. Tests:
 `batched_durability_syncs_every_n_on_sync_and_before_claims`,
 `appends_leave_no_staging_residue`.
+
+### FIONN-LEDGER-04 — no read-only way to follow another device's ledger (solo-keep multi-writer merge) — IN PROGRESS 2026-12-06
+
+Asked by: solo-linkup (for the owner, 2026-12-06: "tell fionn to tell solo-keep to make this
+change. and await its conclusion").
+
+The owner's design: several devices write one solo-keep library, each to its own fenced
+`DirectoryLedger` (`home/log/<device>`), and fionn's causal model merges them. Today
+solo-keep replays only its own device's ledger, so a second device's writes are never seen
+and linkup must run a single writer. Wanted, in solo-keep (handed to solo-keep; fionn does
+not write ../solo-keep): replay every `home/log/*` ledger read-only into one `CausalDag`,
+write only to its own ledger, fold deterministically whatever the read order, LWW with a
+total tie-break, an `Engine::refresh()` that reads other ledgers from their last offsets,
+and tests (same/different items either order, never appends to another's ledger,
+obliterate holds across devices).
+
+fionn's part: name the API (fionn-causal `CausalDag` + `topological_sort`, whose
+`confluent_cmp` order — hlc, fork-choice hash, `EffectId` — is independent of insertion
+order; `Frontier`/`TipSet` for per-item tips) and fix the gap: `DirectoryLedger::open`
+creates directories and takes a write `flock`, so it cannot read a ledger on a read-only
+mount and contends with that ledger's writer.

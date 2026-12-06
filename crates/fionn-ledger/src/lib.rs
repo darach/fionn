@@ -10,6 +10,9 @@
 
 pub mod conformance;
 pub mod object;
+mod reader;
+
+pub use reader::LedgerReader;
 
 use fionn_cas::{Sha256Scheme, content_root};
 use fs2::FileExt;
