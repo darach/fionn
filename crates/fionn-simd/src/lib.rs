@@ -13,7 +13,7 @@
 //! - [`ScalarSkip`] - Byte-by-byte baseline
 //! - [`LangdaleSkip`] - Langdale-Lemire XOR prefix algorithm
 //! - [`JsonSkiSkip`] - `JSONSki` bracket counting (default)
-//! - [`Avx2Skip`] - AVX2 SIMD acceleration (`x86_64`)
+//! - `Avx2Skip` - AVX2 SIMD acceleration (`x86`/`x86_64` only)
 //!
 //! Use [`SkipStrategy`] for runtime selection of the best strategy.
 

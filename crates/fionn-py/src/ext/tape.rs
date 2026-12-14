@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::exceptions::JSONDecodeError;
 
 /// Schema for filtered parsing.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct Schema {
     fields: Vec<String>,

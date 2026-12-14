@@ -94,6 +94,11 @@ impl SkipStrategy {
 
     /// Get the best available SIMD strategy for this platform
     #[must_use]
+    // Only x86 needs the runtime AVX2 probe; elsewhere the body is const-evaluable.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64")),
+        allow(clippy::missing_const_for_fn)
+    )]
     pub fn best_simd() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {

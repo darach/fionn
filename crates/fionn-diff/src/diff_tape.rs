@@ -28,6 +28,7 @@
 use fionn_core::Result;
 use fionn_core::tape_source::{TapeNodeKind, TapeSource, TapeValue};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// A tape diff operation
 #[derive(Debug, Clone, PartialEq)]
@@ -294,15 +295,14 @@ fn diff_at_path<S: TapeSource, T: TapeSource>(
                         )?;
                     }
                 }
-                TapeNodeKind::Value | TapeNodeKind::Key => {
-                    // Compare scalar values
-                    if !values_equal(source, src_idx, target, tgt_idx) {
-                        let value = extract_value(target, tgt_idx)?;
-                        diff.push(TapeDiffOp::Replace {
-                            path: path.to_string(),
-                            value,
-                        });
-                    }
+                TapeNodeKind::Value | TapeNodeKind::Key
+                    if !values_equal(source, src_idx, target, tgt_idx) =>
+                {
+                    let value = extract_value(target, tgt_idx)?;
+                    diff.push(TapeDiffOp::Replace {
+                        path: path.to_string(),
+                        value,
+                    });
                 }
                 _ => {
                     // ObjectEnd, ArrayEnd - should not be diffed directly
@@ -624,8 +624,8 @@ fn serialize_value<T: TapeSource>(tape: &T, idx: usize, output: &mut String) -> 
                         current_idx = serialize_value(tape, current_idx, output)?;
                     }
                     output.push('}');
-                    // Skip past ObjectEnd
-                    Ok(current_idx + 1)
+                    // Skip past ObjectEnd, when the tape has one (empty containers may not)
+                    Ok(skip_end(tape, current_idx, true))
                 }
                 TapeNodeKind::ArrayStart { count } => {
                     output.push('[');
@@ -637,8 +637,8 @@ fn serialize_value<T: TapeSource>(tape: &T, idx: usize, output: &mut String) -> 
                         current_idx = serialize_value(tape, current_idx, output)?;
                     }
                     output.push(']');
-                    // Skip past ArrayEnd
-                    Ok(current_idx + 1)
+                    // Skip past ArrayEnd, when the tape has one (empty containers may not)
+                    Ok(skip_end(tape, current_idx, false))
                 }
                 TapeNodeKind::Value | TapeNodeKind::Key => {
                     if let Some(val) = tape.value_at(idx) {
@@ -650,6 +650,15 @@ fn serialize_value<T: TapeSource>(tape: &T, idx: usize, output: &mut String) -> 
             }
         }
         None => Ok(idx + 1),
+    }
+}
+
+/// Index after a container's end marker: `idx + 1` if `idx` is that marker, else `idx`.
+fn skip_end<T: TapeSource>(tape: &T, idx: usize, object: bool) -> usize {
+    match tape.node_at(idx).map(|n| n.kind) {
+        Some(TapeNodeKind::ObjectEnd) if object => idx + 1,
+        Some(TapeNodeKind::ArrayEnd) if !object => idx + 1,
+        _ => idx,
     }
 }
 
@@ -670,16 +679,22 @@ fn serialize_tape_value(val: &TapeValue<'_>, output: &mut String) {
 }
 
 fn escape_json_string(s: &str) -> Cow<'_, str> {
-    if s.bytes()
-        .any(|b| matches!(b, b'"' | b'\\' | b'\n' | b'\r' | b'\t'))
-    {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        Cow::Owned(escaped)
+    if s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        let mut out = String::with_capacity(s.len() + 8);
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(s)
     }

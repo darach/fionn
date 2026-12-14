@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "fionn-cas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Content-addressed accumulation (Merkle root + inclusion proofs) over opaque byte leaves, generic over the hash"
+readme = "README.md"
+keywords = ["merkle", "content-addressed", "hash", "inclusion-proof"]
+categories = ["cryptography", "data-structures"]
+
+[dependencies]
+sha2 = { version = "0.11", optional = true }
+blake3 = { version = "1", optional = true }
+rayon = { version = "1.10", optional = true }
+
+[features]
+default = []
+# Optional convenience hash schemes. Off by default so the crate carries no
+# cryptographic dependency unless a caller explicitly opts in.
+sha256 = ["dep:sha2"]
+# `Blake3Scheme` — BLAKE3 is SIMD-accelerated and typically far faster than
+# SHA-256 for the same job.
+blake3 = ["dep:blake3"]
+# Data-parallel `content_root_par` / `MerkleTree::build_par` via rayon.
+parallel = ["dep:rayon"]
+# Off-by-default prototypes (batch multiproofs, append-only MMR). NOT stable API;
+# exists to measure value before any integration decision.
+experimental = []
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+sha2 = "0.11"
+
+[[bench]]
+name = "cas_bench"
+harness = false
+required-features = ["sha256"]
+
+[lints]
+workspace = true

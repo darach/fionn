@@ -8,6 +8,7 @@
 #![deny(missing_docs)]
 #![deny(rust_2018_idioms)]
 #![deny(clippy::pedantic)]
+#![allow(clippy::assert_is_empty)]
 #![deny(clippy::nursery)]
 
 // Core types
@@ -19,6 +20,15 @@ pub use fionn_core::{DsonError, DsonOperation, MergeStrategy, OperationValue, Re
 
 // Tape
 pub use fionn_tape as tape;
+
+// Durable compare-and-append ledger
+pub use fionn_ledger as ledger;
+
+// Content-addressed accumulation (Merkle root + inclusion proofs)
+pub use fionn_cas as cas;
+
+// Detached digital signatures (non-repudiation), generic over the algorithm
+pub use fionn_sig as sig;
 
 // Operations and processors
 pub use fionn_ops as ops;

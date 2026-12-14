@@ -19,7 +19,7 @@ use pyo3::types::{PyBytes, PyString};
 /// >>> fionn.dumps({"outer": fragment})
 /// b'{"outer":{"nested": true}}'
 /// ```
-#[pyclass(frozen)]
+#[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
 pub struct Fragment {
     /// The raw JSON bytes

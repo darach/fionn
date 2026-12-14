@@ -1,3 +1,15 @@
+[advisories]
+# Vulnerabilities and unsound advisories always fail. Unmaintained crates we
+# cannot drop yet are listed with a reason; revisit when the upstream moves.
+ignore = [
+    # unsafe-libyaml via serde_yaml (deprecated). Tracked: migrate the YAML
+    # backend off serde_yaml.
+    { id = "RUSTSEC-2024-0449", reason = "transitive via serde_yaml; YAML backend migration pending" },
+    # chrono and humantime arrive only through object_store (fionn-object-store).
+    { id = "RUSTSEC-2026-0543", reason = "chrono: transitive via object_store; no maintained replacement upstream yet" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: transitive via object_store; no maintained replacement upstream yet" },
+]
+
 [licenses]
 # List of explicitly allowed licenses
 # https://spdx.org/licenses/

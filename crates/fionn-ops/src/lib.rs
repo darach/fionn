@@ -10,6 +10,7 @@
 #![deny(missing_docs)]
 #![deny(rust_2018_idioms)]
 #![deny(clippy::pedantic)]
+#![allow(clippy::assert_is_empty)]
 #![deny(clippy::nursery)]
 
 /// Canonical operations and optimization

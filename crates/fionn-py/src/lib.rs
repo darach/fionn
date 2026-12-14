@@ -37,7 +37,8 @@ pub mod ext;
 /// for batch in fx.IsonlReader("data.isonl"):
 ///     process(batch)
 /// ```
-#[pymodule]
+// Keep the pre-0.28 GIL requirement while upgrading PyO3 for security fixes.
+#[pymodule(gil_used = true)]
 fn fionn(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Version info
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

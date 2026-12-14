@@ -11,6 +11,9 @@
 #![deny(missing_docs)]
 #![deny(rust_2018_idioms)]
 #![deny(clippy::pedantic)]
+#![allow(clippy::assert_is_empty)]
+// Zero-count branches deliberately leave averages unchanged or set explicit defaults.
+#![allow(clippy::manual_checked_ops)]
 #![deny(clippy::nursery)]
 
 /// Streaming data pipeline processing

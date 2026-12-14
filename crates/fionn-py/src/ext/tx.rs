@@ -17,7 +17,7 @@ use crate::compat::options::DumpOptions;
 use crate::types::py_to_json;
 
 /// Transaction protocol mode.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TxMode {
     /// Read-Atomic Multi-Partition
@@ -57,7 +57,7 @@ impl From<TxMode> for RustTxMode {
 }
 
 /// Transaction lifecycle state.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TxState {
     /// Transaction is accepting operations
@@ -71,7 +71,7 @@ pub enum TxState {
 }
 
 /// A single transaction event returned from commit/abort.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct TxEvent {
     /// Transaction ID.
@@ -423,7 +423,7 @@ impl Transaction {
 }
 
 /// A bundle of transaction events that can be passed to `apply_events`.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct TxEventBundle {
     /// Python-visible events.
@@ -434,7 +434,7 @@ pub struct TxEventBundle {
 }
 
 /// Internal carrier for raw events (used by `apply_events`).
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct TxEventData {
     inner: Vec<fionn_tx::TxEvent>,

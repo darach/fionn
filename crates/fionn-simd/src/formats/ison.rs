@@ -243,10 +243,9 @@ impl IsonParser {
         let header = parts[0];
         let (kind, name) = if let Some(name) = header.strip_prefix("table.") {
             (IsonBlockKind::Table, name.to_string())
-        } else if let Some(name) = header.strip_prefix("object.") {
-            (IsonBlockKind::Object, name.to_string())
         } else {
-            return None;
+            let name = header.strip_prefix("object.")?;
+            (IsonBlockKind::Object, name.to_string())
         };
 
         // Separate field declarations from values

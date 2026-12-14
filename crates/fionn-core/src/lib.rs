@@ -19,6 +19,7 @@
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
 #![deny(clippy::cargo)]
+#![allow(clippy::assert_is_empty)]
 // Allow multiple crate versions - transitive dependency from indexmap/hashbrown
 #![allow(clippy::multiple_crate_versions)]
 

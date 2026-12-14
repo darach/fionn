@@ -13,9 +13,21 @@ use simd_json::value::tape::{Node, Tape};
 mod tape_source_impl;
 pub use tape_source_impl::{ArrayElementIterator, ObjectFieldIterator};
 
+// Byte-offset spans over source JSON (see module docs). Standalone source
+// scanner — does not touch the tape parse/resolve/extract hot paths.
+mod span;
+pub use span::{ByteSpan, CompiledLocator, Located, locate, locate_trie, members, value_span};
+
 // Type aliases for performance-optimized collections
 type FastHashMap<K, V> = AHashMap<K, V>;
 type FastHashSet<T> = AHashSet<T>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchemaMatch {
+    Exclude,
+    Descend,
+    IncludeSubtree,
+}
 
 /// Escape a string for JSON output.
 ///
@@ -344,7 +356,12 @@ impl<S: AsRef<[u8]>> DsonTape<S> {
         let full_value: serde_json::Value = serde_json::from_str(&full_json)
             .map_err(|e| fionn_core::DsonError::ParseError(format!("JSON parse error: {e}")))?;
 
-        let filtered_value = self.filter_json_by_schema(&full_value, schema, &mut Vec::new());
+        let schema_paths: Vec<Vec<String>> = schema
+            .iter()
+            .map(|path| Self::schema_path_segments(path))
+            .collect();
+        let filtered_value =
+            Self::filter_json_by_schema(&full_value, &schema_paths, &mut Vec::new());
         let filtered_json = serde_json::to_string(&filtered_value).map_err(|e| {
             fionn_core::DsonError::SerializationError(format!("JSON serialize error: {e}"))
         })?;
@@ -354,9 +371,8 @@ impl<S: AsRef<[u8]>> DsonTape<S> {
 
     /// Recursively filter JSON value by schema paths
     fn filter_json_by_schema(
-        &self,
         value: &serde_json::Value,
-        schema: &std::collections::HashSet<String>,
+        schema: &[Vec<String>],
         current_path: &mut Vec<String>,
     ) -> serde_json::Value {
         match value {
@@ -365,12 +381,16 @@ impl<S: AsRef<[u8]>> DsonTape<S> {
 
                 for (key, val) in obj {
                     current_path.push(key.clone());
-                    let path_str = current_path.join(".");
-
-                    // Include this field if it matches the schema (SIMD-accelerated)
-                    if self.simd_schema_match(&path_str, schema) {
-                        let filtered_val = self.filter_json_by_schema(val, schema, current_path);
-                        filtered_obj.insert(key.clone(), filtered_val);
+                    match Self::schema_match(current_path, schema) {
+                        SchemaMatch::IncludeSubtree => {
+                            filtered_obj.insert(key.clone(), val.clone());
+                        }
+                        SchemaMatch::Descend => {
+                            let filtered_val =
+                                Self::filter_json_by_schema(val, schema, current_path);
+                            filtered_obj.insert(key.clone(), filtered_val);
+                        }
+                        SchemaMatch::Exclude => {}
                     }
 
                     current_path.pop();
@@ -382,35 +402,61 @@ impl<S: AsRef<[u8]>> DsonTape<S> {
                 let mut filtered_arr = Vec::new();
 
                 for (index, val) in arr.iter().enumerate() {
-                    // For array elements, construct path as "array[index]" format
-                    let array_path = if current_path.is_empty() {
-                        format!("[{index}]")
-                    } else {
-                        format!("{}[{}]", current_path.join("."), index)
-                    };
-
-                    // Check if this array element or any of its children should be included
-                    let should_include = schema.iter().any(|schema_path| {
-                        schema_path == &array_path ||
-                        array_path.starts_with(&format!("{schema_path}.")) ||
-                        schema_path.starts_with(&format!("{array_path}.")) ||
-                        // Also check for wildcard matches
-                        schema_path.starts_with(&format!("{}[{}].", current_path.join("."), index))
-                    });
-
-                    if should_include {
-                        // Add the array index to current path for recursive filtering
-                        current_path.push(format!("[{index}]"));
-                        let filtered_val = self.filter_json_by_schema(val, schema, current_path);
-                        filtered_arr.push(filtered_val);
-                        current_path.pop();
+                    current_path.push(index.to_string());
+                    match Self::schema_match(current_path, schema) {
+                        SchemaMatch::IncludeSubtree => filtered_arr.push(val.clone()),
+                        SchemaMatch::Descend => filtered_arr.push(Self::filter_json_by_schema(
+                            val,
+                            schema,
+                            current_path,
+                        )),
+                        SchemaMatch::Exclude => {}
                     }
+                    current_path.pop();
                 }
 
                 serde_json::Value::Array(filtered_arr)
             }
             // Keep primitive values as-is
             _ => value.clone(),
+        }
+    }
+
+    fn schema_path_segments(path: &str) -> Vec<String> {
+        path.replace('[', ".")
+            .replace(']', "")
+            .split('.')
+            .filter(|segment| !segment.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn schema_match(current_path: &[String], schema: &[Vec<String>]) -> SchemaMatch {
+        if schema.is_empty() {
+            return SchemaMatch::IncludeSubtree;
+        }
+
+        let mut matched_descendant = false;
+        for schema_path in schema {
+            let common = current_path.len().min(schema_path.len());
+            let prefix_matches = current_path
+                .iter()
+                .zip(schema_path)
+                .take(common)
+                .all(|(actual, selected)| selected == "*" || selected == actual);
+            if !prefix_matches {
+                continue;
+            }
+            if schema_path.len() <= current_path.len() {
+                return SchemaMatch::IncludeSubtree;
+            }
+            matched_descendant = true;
+        }
+
+        if matched_descendant {
+            SchemaMatch::Descend
+        } else {
+            SchemaMatch::Exclude
         }
     }
 
@@ -1663,6 +1709,58 @@ mod tests {
             std::collections::HashSet::from(["data".to_string(), "data.items".to_string()]);
         let result = tape.filter_by_schema(&schema);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_filter_by_schema_kubernetes_items_parent_keeps_complete_array() {
+        let input = r#"{"apiVersion":"v1","kind":"ConfigMapList","items":[{"metadata":{"name":"alpha","uid":"uid-a"},"data":{"key":"one"}},{"metadata":{"name":"beta","uid":"uid-b"},"data":{"key":"two"}}]}"#;
+        let tape = DsonTape::parse(input).unwrap();
+        let schema = std::collections::HashSet::from(["items".to_string()]);
+        let filtered = tape.filter_by_schema(&schema).unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_str(&filtered.to_json_string().unwrap()).unwrap();
+        let original: serde_json::Value = serde_json::from_str(input).unwrap();
+
+        assert_eq!(actual["items"], original["items"]);
+        assert!(actual.get("apiVersion").is_none());
+    }
+
+    #[test]
+    fn test_filter_by_schema_kubernetes_items_wildcard_projects_each_item() {
+        let input = r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"99"},"items":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"alpha","namespace":"default","uid":"uid-a","resourceVersion":"10","creationTimestamp":"2026-07-23T00:00:00Z","labels":{"app":"demo"},"annotations":{"owner":"test"}},"data":{"key":"one"},"spec":{"enabled":true},"status":{"phase":"Ready"}},{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"beta","namespace":"default","uid":"uid-b","resourceVersion":"11","creationTimestamp":"2026-07-23T00:00:01Z","labels":{"app":"demo"},"annotations":{"owner":"test"}},"data":{"key":"two"},"spec":{"enabled":false},"status":{"phase":"Pending"}}]}"#;
+        let tape = DsonTape::parse(input).unwrap();
+        let schema = std::collections::HashSet::from([
+            "apiVersion".to_string(),
+            "kind".to_string(),
+            "items.*.apiVersion".to_string(),
+            "items.*.kind".to_string(),
+            "items.*.metadata.name".to_string(),
+            "items.*.metadata.namespace".to_string(),
+            "items.*.metadata.labels".to_string(),
+            "items.*.metadata.annotations".to_string(),
+            "items.*.data".to_string(),
+            "items.*.spec".to_string(),
+            "items.*.status".to_string(),
+        ]);
+        let filtered = tape.filter_by_schema(&schema).unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_str(&filtered.to_json_string().unwrap()).unwrap();
+
+        assert_eq!(actual["items"].as_array().unwrap().len(), 2);
+        assert_eq!(actual["items"][0]["metadata"]["name"], "alpha");
+        assert_eq!(actual["items"][1]["data"]["key"], "two");
+        assert!(actual["items"][0]["metadata"].get("uid").is_none());
+        assert!(
+            actual["items"][0]["metadata"]
+                .get("resourceVersion")
+                .is_none()
+        );
+        assert!(
+            actual["items"][0]["metadata"]
+                .get("creationTimestamp")
+                .is_none()
+        );
+        assert!(actual.get("metadata").is_none());
     }
 
     #[test]

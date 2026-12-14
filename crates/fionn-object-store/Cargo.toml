@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "fionn-object-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Conditional cloud object-store adapters beneath Fionn ledger semantics"
+keywords = ["ledger", "object-storage", "cloud", "fencing"]
+categories = ["database-implementations", "web-programming"]
+
+[features]
+default = ["fs"]
+fs = ["object_store/fs"]
+aws = ["object_store/aws"]
+azure = ["object_store/azure"]
+gcp = ["object_store/gcp"]
+http = ["object_store/http"]
+cloud-all = ["aws", "azure", "gcp", "http"]
+
+[dependencies]
+fionn-ledger = { path = "../fionn-ledger", version = "0.3.0-rc3" }
+object_store = { version = "0.14.1", default-features = false }
+serde_json = "1"
+tokio = { version = "1.47.1", features = ["net", "rt-multi-thread", "time"] }
+url = "2.5.4"
+
+[lints]
+workspace = true

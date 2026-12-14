@@ -123,13 +123,11 @@ fn check_durability(committed_events: &[Vec<fionn_tx::TxEvent>]) -> Result<(), S
                 TxEventKind::Commit => {
                     committed_tx_ids.insert(event.tx_id);
                 }
-                TxEventKind::Abort => {
-                    if committed_tx_ids.contains(&event.tx_id) {
-                        return Err(format!(
-                            "Durability violation: tx {} committed then aborted",
-                            event.tx_id
-                        ));
-                    }
+                TxEventKind::Abort if committed_tx_ids.contains(&event.tx_id) => {
+                    return Err(format!(
+                        "Durability violation: tx {} committed then aborted",
+                        event.tx_id
+                    ));
                 }
                 _ => {}
             }

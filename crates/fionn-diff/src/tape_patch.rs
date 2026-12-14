@@ -197,16 +197,7 @@ fn apply_tape_diff_op(value: &mut Value, op: &TapeDiffOp<'_>) -> Result<()> {
             set_at_path(value, path, copied)?;
         }
 
-        TapeDiffOp::AddRef {
-            path,
-            tape_index: _,
-            ..
-        }
-        | TapeDiffOp::ReplaceRef {
-            path,
-            tape_index: _,
-            ..
-        } => {
+        TapeDiffOp::AddRef { path, .. } | TapeDiffOp::ReplaceRef { path, .. } => {
             // Ref operations require the target tape - use placeholder
             set_at_path(value, path, Value::Null)?;
         }
