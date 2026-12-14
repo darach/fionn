@@ -22,7 +22,7 @@ use std::arch::x86_64::{
 use std::arch::x86::*;
 
 #[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::*;
+use std::arch::aarch64::{vceqq_u8, vcgeq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 use std::sync::OnceLock;
@@ -122,7 +122,7 @@ pub fn needs_quoting(bytes: &[u8]) -> bool {
 
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { needs_quoting_neon(bytes) };
+        unsafe { needs_quoting_neon(bytes) }
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -350,7 +350,7 @@ pub fn needs_escape(bytes: &[u8]) -> bool {
 
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { needs_escape_neon(bytes) };
+        unsafe { needs_escape_neon(bytes) }
     }
 
     #[cfg(not(target_arch = "aarch64"))]

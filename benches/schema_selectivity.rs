@@ -20,7 +20,9 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
-use fionn_simd::{Avx2Skip, JsonSkiSkip, LangdaleSkip, ScalarSkip, Skip, SkipStrategy};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use fionn_simd::Avx2Skip;
+use fionn_simd::{JsonSkiSkip, LangdaleSkip, ScalarSkip, Skip, SkipStrategy};
 use fionn_stream::skiptape::CompiledSchema;
 use fionn_stream::skiptape::jsonl::SimdJsonlBatchProcessor;
 
@@ -141,6 +143,7 @@ fn bench_skip_strategies(c: &mut Criterion) {
         b.iter(|| black_box(skip.skip_object(black_box(slice))));
     });
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     group.bench_function("avx2/nested_50", |b| {
         let skip = Avx2Skip::new();
         b.iter(|| black_box(skip.skip_object(black_box(slice))));
@@ -152,8 +155,11 @@ fn bench_skip_strategies(c: &mut Criterion) {
 fn bench_skip_scaling(c: &mut Criterion) {
     let mut group = c.benchmark_group("skip/scaling");
 
-    // Use AVX2 (best available) for scaling tests
+    // Use the best available SIMD skipper for scaling tests (AVX2 on x86)
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let skip = Avx2Skip::new();
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let skip = JsonSkiSkip::new();
 
     // Nested objects at various depths
     for depth in [10, 50, 100, 200] {
@@ -210,6 +216,7 @@ fn bench_skip_vs_parse(c: &mut Criterion) {
     });
 
     // SIMD skip (skip entire document without parsing)
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     group.bench_function("fionn_avx2/skip_only", |b| {
         let skip = Avx2Skip::new();
         let bytes = json.as_bytes();
@@ -293,6 +300,7 @@ fn bench_best_strategy(c: &mut Criterion) {
     });
 
     // Compare with explicit AVX2
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     group.bench_function("explicit_avx2", |b| {
         let skip = Avx2Skip::new();
         b.iter(|| black_box(skip.skip_object(black_box(slice))));

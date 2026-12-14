@@ -13,7 +13,7 @@ keywords = ["signature", "ed25519", "non-repudiation", "crypto"]
 categories = ["cryptography", "authentication"]
 
 [dependencies]
-ed25519-dalek = { version = "2", optional = true }
+ed25519-dalek = { version = "3", optional = true }
 # Apache-2.0/MIT, as the no-GPL rule requires. `ecdsa` brings the signature traits.
 p256 = { version = "0.14", optional = true, default-features = false, features = ["ecdsa", "std"] }
 
